@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight, FileText, Plus, Search, UsersRound, Filter } from 'lucide-react';
-import { listPatientsByProcedure, listProcedureCodes, type BackendPatient } from './lib/backendPatients';
+import { listPatientPipeline, listPatientsByProcedure, listProcedureCodes, type BackendPatient, type PatientPipeline } from './lib/backendPatients';
 import { backendAvailable } from './lib/backend';
 import PatientWorkspace, { type WorkspacePatient } from './PatientWorkspace';
 import LoadingPanel from './components/LoadingPanel';
@@ -19,40 +19,32 @@ const stageColor = (stage: string) => {
   }
 };
 
-const demoSource = (name: string) => {
-  const sources = ['Instagram', 'Facebook', 'TikTok', 'Phone', 'Existing patient', 'Referral'];
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) hash = (hash << 5) - hash + name.charCodeAt(i);
-  return sources[Math.abs(hash) % sources.length];
-};
+const PROCEDURES_SHOWN = 5;
 
-const demoStage = (name: string) => {
-  const stages = STAGES.slice(1);
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) hash = (hash << 5) - hash + name.charCodeAt(i);
-  return stages[Math.abs(hash) % stages.length];
-};
-
-const demoCaseValue = (name: string) => {
-  let hash = 0;
-  for (let i = 0; i < name.length; i++) hash = (hash << 5) - hash + name.charCodeAt(i);
-  return 1500 + (Math.abs(hash) % 35000);
-};
-
-const demoNextStep = (stage: string) => {
-  const steps: Record<string, string[]> = {
-    Lead: ['Schedule consultation', 'Send intro packet', 'Call to book'],
-    'Consult Set': ['Confirm virtual consultation', 'Send pre-visit forms', 'Verify insurance'],
-    Presented: ['Discuss financing options', 'Review treatment proposal', 'Answer treatment questions'],
-    Accepted: ['Book scan appointment', 'Confirm crown appointment', 'Schedule procedure'],
-    'In Treatment': ['Post-op check-in', 'Review lab try-in', 'Take impressions'],
-    Completed: ['Hygiene recall', '6-month checkup', 'Annual exam'],
-  };
-  const list = steps[stage] ?? ['Follow up'];
-  let hash = 0;
-  for (let i = 0; i < stage.length; i++) hash = (hash << 5) - hash + stage.charCodeAt(i);
-  return list[Math.abs(hash) % list.length];
-};
+/** A patient's procedures, one per line; long lists show the first few with a toggle for the rest. */
+function ProcedureList({ patNum, text }: { patNum: number; text: string }) {
+  const [expanded, setExpanded] = useState(false);
+  const lines = text.split('\n').filter((line) => line.trim() !== '');
+  const shown = expanded ? lines : lines.slice(0, PROCEDURES_SHOWN);
+  const hidden = lines.length - PROCEDURES_SHOWN;
+  return (
+    <div className="text-[11px] font-semibold leading-snug text-slate-700" data-testid={`text-procedures-${patNum}`}>
+      {shown.map((line, i) => (
+        <p key={i} className="break-words">{line}</p>
+      ))}
+      {hidden > 0 && (
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="mt-0.5 text-[10px] font-semibold text-blue-600 hover:underline"
+          data-testid={`button-toggle-procedures-${patNum}`}
+        >
+          {expanded ? 'Show less' : `+${hidden} more`}
+        </button>
+      )}
+    </div>
+  );
+}
 
 export interface ProcedurePatientRow {
   patNum: number;
@@ -65,17 +57,19 @@ export interface ProcedurePatientRow {
   nextStep: string;
 }
 
-function toProcedureRow(patient: BackendPatient): ProcedurePatientRow {
+// Source, stage, case value and next step come from the patient's Open Dental data
+// (GET /api/patients/pipeline); a patient it doesn't cover yet shows as not recorded.
+function toProcedureRow(patient: BackendPatient, pipeline: PatientPipeline | undefined): ProcedurePatientRow {
   const name = patient.preferred?.trim() || `${patient.firstName} ${patient.lastName}`;
   return {
     patNum: patient.patNum,
     name,
     initials: `${patient.firstName[0] || ''}${patient.lastName[0] || ''}`.toUpperCase(),
     procedure: patient.procedure || 'All procedures',
-    source: demoSource(name),
-    stage: demoStage(name),
-    caseValue: demoCaseValue(name),
-    nextStep: demoNextStep(demoStage(name)),
+    source: pipeline?.source ?? 'Not recorded',
+    stage: pipeline?.stage ?? 'Lead',
+    caseValue: pipeline?.caseValue ?? 0,
+    nextStep: pipeline?.nextStep || '—',
   };
 }
 
@@ -115,9 +109,9 @@ export default function PatientsByProcedureScreen() {
       progress = Math.min(progress + 8, 90);
       setLoadProgress(progress);
     }, 50);
-    listPatientsByProcedure(procCode)
-      .then((patients) => {
-        const next = patients.map((p) => toProcedureRow(p));
+    Promise.all([listPatientsByProcedure(procCode), listPatientPipeline()])
+      .then(([patients, pipeline]) => {
+        const next = patients.map((p) => toProcedureRow(p, pipeline.get(p.patNum)));
         setRows(next);
         setError('');
       })
@@ -292,8 +286,8 @@ export default function PatientsByProcedureScreen() {
                       </div>
                     </div>
                   </td>
-                  <td className="px-3 py-3">
-                    <span className="text-[11px] font-semibold text-slate-700">{row.procedure}</span>
+                  <td className="max-w-[260px] px-3 py-3 align-top">
+                    <ProcedureList patNum={row.patNum} text={row.procedure} />
                   </td>
                   <td className="px-3 py-3">
                     <span className="text-[11px] text-slate-600">{row.source}</span>

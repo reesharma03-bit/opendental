@@ -13,6 +13,7 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
@@ -47,7 +48,7 @@ class AssistantTest {
         ClinicRepository clinics = mock(ClinicRepository.class);
         when(clinics.findByIsActiveTrue()).thenReturn(List.of(Clinic.builder().id(UUID.randomUUID()).isActive(true).build()));
         tools = new AssistantTools(mock(JdbcTemplate.class), clinics, mock(DashboardService.class), mock(ResourceRecordStore.class),
-                new PermissionResolver());
+                new PermissionResolver(), mock(AssistantSql.class));
     }
 
     @Test
@@ -160,6 +161,108 @@ class AssistantTest {
 
         assertThatThrownBy(() -> service.ask(List.of(new AssistantService.Turn("user", "Hi")), Role.ADMIN.permissions()))
                 .isInstanceOf(ApiException.class).hasMessageContaining("GROQ_API_KEY");
+    }
+
+    @Test
+    void aPerMinuteLimitIsWaitedOutAndRetried() {
+        RestTemplate http = new RestTemplate();
+        MockRestServiceServer groq = MockRestServiceServer.bindTo(http).build();
+        HttpHeaders retry = new HttpHeaders();
+        retry.add("retry-after", "2.5");
+        groq.expect(requestTo("https://groq.test/v1/chat/completions"))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS).headers(retry).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"error\":{\"message\":\"Rate limit reached on tokens per minute (TPM)\"}}"));
+        groq.expect(requestTo("https://groq.test/v1/chat/completions")).andRespond(withSuccess("""
+                {"choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"42 patients."}}]}
+                """, MediaType.APPLICATION_JSON));
+        List<Double> waits = new java.util.ArrayList<>();
+        AssistantService service = new AssistantService(tools, "test-key", "m", "https://groq.test/v1", http) {
+            @Override
+            void sleep(double seconds) {
+                waits.add(seconds);
+            }
+        };
+
+        AssistantService.Answer answer = service.ask(List.of(new AssistantService.Turn("user", "How many?")), Role.ADMIN.permissions());
+
+        assertThat(answer.answer()).isEqualTo("42 patients.");
+        assertThat(waits).containsExactly(2.5);
+        groq.verify();
+    }
+
+    @Test
+    void theDailyLimitIsReportedWithoutWaiting() {
+        RestTemplate http = new RestTemplate();
+        MockRestServiceServer groq = MockRestServiceServer.bindTo(http).build();
+        groq.expect(requestTo("https://groq.test/v1/chat/completions"))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"error\":{\"message\":\"Rate limit reached on tokens per day (TPD)\"}}"));
+        AssistantService service = new AssistantService(tools, "test-key", "m", "https://groq.test/v1", http) {
+            @Override
+            void sleep(double seconds) {
+                throw new AssertionError("should not wait for the daily limit");
+            }
+        };
+
+        assertThatThrownBy(() -> service.ask(List.of(new AssistantService.Turn("user", "How many?")), Role.ADMIN.permissions()))
+                .isInstanceOf(ApiException.class).hasMessageContaining("daily limit");
+    }
+
+    @Test
+    void openRoutersDailyLimitIsReported() {
+        RestTemplate http = new RestTemplate();
+        MockRestServiceServer router = MockRestServiceServer.bindTo(http).build();
+        router.expect(requestTo("https://router.test/v1/chat/completions"))
+                .andRespond(withStatus(HttpStatus.TOO_MANY_REQUESTS).contentType(MediaType.APPLICATION_JSON)
+                        .body("{\"error\":{\"message\":\"Rate limit exceeded: free-models-per-day\",\"code\":429}}"));
+        AssistantService service = new AssistantService(tools, "test-key", "m", "https://router.test/v1", http);
+        List<AssistantService.Turn> question = List.of(new AssistantService.Turn("user", "How many?"));
+
+        assertThatThrownBy(() -> service.ask(question, Role.ADMIN.permissions()))
+                .isInstanceOf(ApiException.class).hasMessageContaining("daily limit");
+    }
+
+    /** A service over {@code http} that records its waits instead of sleeping. */
+    private AssistantService recordingWaits(RestTemplate http, List<Double> waits) {
+        return new AssistantService(tools, "test-key", "m", "https://router.test/v1", http) {
+            @Override
+            void sleep(double seconds) {
+                waits.add(seconds);
+            }
+        };
+    }
+
+    @Test
+    void aMomentaryProviderFailureIsRetried() {
+        RestTemplate http = new RestTemplate();
+        MockRestServiceServer router = MockRestServiceServer.bindTo(http).build();
+        // Once as a 502, once as OpenRouter's 200 with an error inside.
+        router.expect(requestTo("https://router.test/v1/chat/completions")).andRespond(withStatus(HttpStatus.BAD_GATEWAY));
+        router.expect(requestTo("https://router.test/v1/chat/completions"))
+                .andRespond(withSuccess("{\"error\":{\"message\":\"Provider returned error\",\"code\":502}}", MediaType.APPLICATION_JSON));
+        router.expect(requestTo("https://router.test/v1/chat/completions")).andRespond(withSuccess(
+                "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"42 patients.\"}}]}", MediaType.APPLICATION_JSON));
+        List<Double> waits = new java.util.ArrayList<>();
+
+        AssistantService.Answer answer = recordingWaits(http, waits)
+                .ask(List.of(new AssistantService.Turn("user", "How many?")), Role.ADMIN.permissions());
+
+        assertThat(answer.answer()).isEqualTo("42 patients.");
+        assertThat(waits).containsExactly(1.0, 3.0);
+        router.verify();
+    }
+
+    @Test
+    void aLastingProviderFailureIsReportedAfterTheRetries() {
+        RestTemplate http = new RestTemplate();
+        MockRestServiceServer router = MockRestServiceServer.bindTo(http).build();
+        router.expect(org.springframework.test.web.client.ExpectedCount.times(3), requestTo("https://router.test/v1/chat/completions"))
+                .andRespond(withStatus(HttpStatus.BAD_GATEWAY));
+
+        assertThatThrownBy(() -> recordingWaits(http, new java.util.ArrayList<>())
+                .ask(List.of(new AssistantService.Turn("user", "How many?")), Role.ADMIN.permissions()))
+                .isInstanceOf(ApiException.class).hasMessageContaining("try again in a minute");
+        router.verify();
     }
 
     private static List<Object> names(List<Map<String, Object>> defined) {

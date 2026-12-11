@@ -96,6 +96,31 @@ export async function listPatientsByProcedure(procCode: string | null): Promise<
   return (await request<Raw[]>(`/api/patients/by-procedure${query}`)).map(mapBackendPatient);
 }
 
+/** Where a patient stands, worked out by the backend from their Open Dental data. */
+export interface PatientPipeline {
+  source: string;
+  stage: string;
+  caseValue: number;
+  nextStep: string;
+}
+
+/** Every patient's source, stage, case value and next step, by PatNum. */
+export async function listPatientPipeline(): Promise<Map<number, PatientPipeline>> {
+  const rows = (await request<Raw[]>('/api/patients/pipeline')) ?? [];
+  const byPatNum = new Map<number, PatientPipeline>();
+  for (const raw of rows) {
+    const patNum = pickNum(raw, 'pat_num', 'patNum') ?? 0;
+    if (!patNum) continue;
+    byPatNum.set(patNum, {
+      source: pick(raw, 'source') || 'Not recorded',
+      stage: pick(raw, 'stage') || 'Lead',
+      caseValue: pickNum(raw, 'case_value', 'caseValue') ?? 0,
+      nextStep: pick(raw, 'next_step', 'nextStep') || '',
+    });
+  }
+  return byPatNum;
+}
+
 export async function createBackendPatient(input: Record<string, string>): Promise<void> {
   const src: Record<string, string> = {};
   for (const [k, v] of Object.entries(input)) {

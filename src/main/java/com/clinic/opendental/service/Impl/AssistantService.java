@@ -31,8 +31,9 @@ import java.util.Set;
 
 /**
  * The dashboard's AI Assistant: answers staff questions about the practice using a
- * model served by Groq (OpenAI-compatible chat completions with tool calling) and a
- * fixed set of read-only tools over our database ({@link AssistantTools}).
+ * model behind any OpenAI-compatible chat completions API with tool calling (Groq, OpenRouter) and read-only
+ * tools over our database ({@link AssistantTools}), including its own SELECTs over this
+ * clinic's data for counts and analysis ({@link AssistantSql}).
  *
  * <p>The assistant cannot change data. Conversations are not stored; the browser sends
  * the visible history with each question. Logs record which tools ran, never the
@@ -53,11 +54,21 @@ public class AssistantService {
     public record Answer(String answer, List<String> toolsUsed, List<PatientRef> patients) {
     }
 
-    private static final int MAX_TURNS = 20;
-    private static final int MAX_TURN_CHARS = 4_000;
-    private static final int MAX_TOOL_ROUNDS = 8;
+    /**
+     * Earlier turns are re-sent with every call, and providers limit text per minute: keep the
+     * recent ones, and earlier answers short.
+     */
+    private static final int MAX_TURNS = 10;
+    private static final int MAX_TURN_CHARS = 2_000;
+    private static final int MAX_TOOL_ROUNDS = 12;
     private static final int MAX_ANSWER_TOKENS = 2_048;
-    /** Plain mapper: the request/response format is Groq's, not our API's snake_case. */
+    static final int MAX_RATE_LIMIT_RETRIES = 2;
+    static final int MAX_RATE_LIMIT_WAIT_SECONDS = 20;
+    private static final int DEFAULT_RATE_LIMIT_WAIT_SECONDS = 6;
+    /** Seconds to wait before each retry when the model's host fails (5xx); these are usually momentary. */
+    private static final double[] OUTAGE_WAITS_SECONDS = {1, 3};
+    private static final java.util.regex.Pattern JSON_MESSAGE = java.util.regex.Pattern.compile("\"message\"\\s*:\\s*\"([^\"]*)\"");
+    /** Plain mapper: the request/response format is the provider's, not our API's snake_case. */
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private static final String SYSTEM_PROMPT = """
@@ -82,6 +93,29 @@ public class AssistantService {
             security numbers or other identifiers that weren't asked for.
             - Medical questions: you can summarise what is recorded (allergies, problems, medications), but \
             leave clinical judgement to the dentist.
+
+            Analysing the data (run_sql):
+            - For "how many", totals, averages, percentages, rankings, trends, comparisons or anything the other \
+            tools don't cover, query the database with run_sql. Never count or add up a list returned by another \
+            tool: those lists are capped and the result would be wrong.
+            - If you're unsure of a column or of the fields of a record type, call describe_data first (with \
+            'resource' for one od_records type). Don't guess field names.
+            - Count patients with COUNT(DISTINCT pat_num). Join to patients on pat_num for names.
+            - Most Open Dental record types are in od_records: filter on resource and read fields with \
+            data->>'Field'. Their values are text: cast with ::numeric / ::date, treat '0001-01-01' as no date, \
+            and true/false as the strings 'true'/'false'. Useful types: allergies (defDescription, Reaction, \
+            StatusIsActive), diseases = medical problems (diseaseDefName, ProbStatus), medicationpats, payments \
+            (PayAmt, PayDate, payType), paysplits, claims (ClaimStatus, ClaimFee, DateService), claimprocs, \
+            insplans, inssubs, patplans, carriers, recalls (DateDue, DateScheduled), commlogs (CommDateTime, Note), \
+            treatplans, proctps, referrals and refattaches (referralName, ReferralType 'RefFrom' = how the patient \
+            was referred), adjustments, statements.
+            - Codes: procedure_logs.proc_status C = completed, TP = treatment planned, EC/EO = existing, R = \
+            referred out, D = deleted (leave out). appointments.apt_status Scheduled, Complete, Broken, \
+            UnschedList, Planned; leave out is_deleted rows. patients.pat_status Patient = active.
+            - Production = sum of proc_fee of completed procedures; collections = sum of payments.
+            - Lead with the number, then say briefly what it counts (e.g. "only active allergies"). For a list \
+            longer than about 15 rows, summarise and offer the rest instead of pasting it all.
+            - If a query errors, read the message, fix the SQL and try again.
             """;
 
     private final AssistantTools tools;
@@ -121,7 +155,7 @@ public class AssistantService {
     public Answer ask(List<Turn> history, Set<Permission> permissions) {
         if (!configured()) {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
-                    "The AI Assistant is not set up yet. Set GROQ_API_KEY on the backend and restart it.");
+                    "The AI Assistant is not set up yet. Set ASSISTANT_API_KEY on the backend and restart it.");
         }
         ArrayNode messages = toMessages(history);
         List<Map<String, Object>> toolDefinitions = tools.tools(permissions);
@@ -162,8 +196,71 @@ public class AssistantService {
                 "That needed more lookups than I'm allowed in one answer. Please ask a narrower question.");
     }
 
-    /** One chat-completions call to Groq. */
+    /**
+     * One chat-completions call. When the provider's per-minute limit is reached it says how long
+     * to wait: up to {@value #MAX_RATE_LIMIT_RETRIES} times, a wait of at most
+     * {@value #MAX_RATE_LIMIT_WAIT_SECONDS}s is sat out and the call retried. A failure on the
+     * provider's side is retried too, after a short wait.
+     */
     private JsonNode complete(ArrayNode messages, List<Map<String, Object>> toolDefinitions) {
+        int outages = 0;
+        for (int attempt = 0; ; ) {
+            try {
+                return completeOnce(messages, toolDefinitions);
+            } catch (Outage e) {
+                if (outages >= OUTAGE_WAITS_SECONDS.length) {
+                    throw new ApiException(HttpStatus.BAD_GATEWAY, "The AI service is having trouble right now ("
+                            + e.code + "). Please try again in a minute.");
+                }
+                sleep(OUTAGE_WAITS_SECONDS[outages++]);
+            } catch (RateLimited e) {
+                if (e.daily) {
+                    throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "The AI service's daily limit is used up. "
+                            + "It resets within 24 hours; a paid plan has much higher limits.");
+                }
+                double wait = e.retryAfterSeconds > 0 ? e.retryAfterSeconds : DEFAULT_RATE_LIMIT_WAIT_SECONDS;
+                if (attempt >= MAX_RATE_LIMIT_RETRIES || wait > MAX_RATE_LIMIT_WAIT_SECONDS) {
+                    throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "The AI service is busy (its per-minute limit "
+                            + "is reached). Please try again in " + Math.max(1, (long) Math.ceil(wait)) + " seconds.");
+                }
+                attempt++;
+                sleep(wait);
+            }
+        }
+    }
+
+    /** The provider, or the host running the model, failed to answer: worth trying again. */
+    private static final class Outage extends RuntimeException {
+        final String code;
+
+        Outage(String code) {
+            super("provider failure", null, false, false);
+            this.code = code;
+        }
+    }
+
+    /** The provider answered 429: how long it asks us to wait, and whether it's the daily limit (waiting won't help). */
+    private static final class RateLimited extends RuntimeException {
+        final double retryAfterSeconds;
+        final boolean daily;
+
+        RateLimited(double retryAfterSeconds, boolean daily) {
+            super("rate limited", null, false, false);
+            this.retryAfterSeconds = retryAfterSeconds;
+            this.daily = daily;
+        }
+    }
+
+    void sleep(double seconds) {
+        try {
+            Thread.sleep((long) (seconds * 1000) + 250);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "The AI request was interrupted.");
+        }
+    }
+
+    private JsonNode completeOnce(ArrayNode messages, List<Map<String, Object>> toolDefinitions) {
         ObjectNode body = JSON.createObjectNode();
         body.put("model", model);
         body.set("messages", messages);
@@ -180,16 +277,38 @@ public class AssistantService {
         try {
             String response = http.postForObject(baseUrl + "/chat/completions",
                     new HttpEntity<>(body.toString(), headers), String.class);
-            return JSON.readTree(response == null ? "{}" : response);
+            JsonNode reply = JSON.readTree(response == null ? "{}" : response);
+            // OpenRouter can answer 200 with an error instead of choices when the model's host fails.
+            if (reply.hasNonNull("error") && reply.path("choices").isEmpty()) {
+                String code = reply.path("error").path("code").asText("unknown");
+                log.warn("AI Assistant request failed with error code {}: {}", code,
+                        truncate(reply.path("error").path("message").asText(""), 200));
+                throw new Outage(code);
+            }
+            return reply;
         } catch (HttpStatusCodeException e) {
             int status = e.getStatusCode().value();
-            log.warn("AI Assistant request to Groq failed with status {}", status);
+            log.warn("AI Assistant request failed with status {}", status);
             if (status == 401 || status == 403) {
                 throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
-                        "The AI service rejected the API key. Check GROQ_API_KEY on the backend.");
+                        "The AI service rejected the API key. Check ASSISTANT_API_KEY (or GROQ_API_KEY) on the backend.");
             }
             if (status == 429) {
-                throw new ApiException(HttpStatus.TOO_MANY_REQUESTS, "The AI service is busy. Please try again in a minute.");
+                String error = e.getResponseBodyAsString();
+                // The provider's message names the limit (e.g. "tokens per minute (TPM)"); it holds no patient data.
+                java.util.regex.Matcher message = JSON_MESSAGE.matcher(error);
+                log.warn("AI Assistant hit the provider's rate limit: {}", truncate(message.find() ? message.group(1) : error, 300));
+                String lower = error.toLowerCase(Locale.ROOT);
+                boolean daily = lower.contains("per day") || lower.contains("per-day") || lower.contains("(tpd)") || lower.contains("(rpd)");
+                throw new RateLimited(retryAfter(e.getResponseHeaders()), daily);
+            }
+            if (status >= 500) {
+                java.util.regex.Matcher message = JSON_MESSAGE.matcher(e.getResponseBodyAsString());
+                log.warn("AI Assistant provider failure {}: {}", status, message.find() ? truncate(message.group(1), 200) : "no details");
+                throw new Outage(String.valueOf(status));
+            }
+            if (status == 402) {
+                throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE, "The AI service account is out of credit.");
             }
             if (status == 400 && e.getResponseBodyAsString().contains("tool_use_failed")) {
                 throw new ApiException(HttpStatus.BAD_GATEWAY,
@@ -201,6 +320,21 @@ public class AssistantService {
         } catch (JsonProcessingException e) {
             throw new ApiException(HttpStatus.BAD_GATEWAY, "The AI service sent a response that couldn't be read.");
         }
+    }
+
+    /** Seconds from the retry-after header (it may have a fraction); 0 when absent. */
+    static double retryAfter(HttpHeaders headers) {
+        String value = headers == null ? null : headers.getFirst("retry-after");
+        if (value == null || value.isBlank()) return 0;
+        try {
+            return Double.parseDouble(value.trim());
+        } catch (NumberFormatException e) {
+            return 0;
+        }
+    }
+
+    private static String truncate(String text, int max) {
+        return text.length() > max ? text.substring(0, max) + "…" : text;
     }
 
     private String runTool(String name, String arguments, Set<Permission> permissions,

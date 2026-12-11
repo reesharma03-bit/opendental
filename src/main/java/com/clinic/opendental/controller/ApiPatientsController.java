@@ -6,6 +6,7 @@ import com.clinic.opendental.dto.patient.PatientDirectoryResponse;
 import com.clinic.opendental.dto.patient.PatientSimpleResponse;
 import com.clinic.opendental.dto.patient.UpdatePatientRequest;
 import com.clinic.opendental.service.PatientService;
+import com.clinic.opendental.service.Impl.PatientPipelineService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
@@ -21,9 +22,11 @@ import java.util.Objects;
 public class ApiPatientsController {
 
     private final PatientService patientService;
+    private final PatientPipelineService pipelineService;
 
-    public ApiPatientsController(PatientService patientService) {
+    public ApiPatientsController(PatientService patientService, PatientPipelineService pipelineService) {
         this.patientService = patientService;
+        this.pipelineService = pipelineService;
     }
 
     /**
@@ -82,6 +85,12 @@ public class ApiPatientsController {
     @GetMapping("/by-procedure")
     public ResponseEntity<List<PatientResponse>> getPatientsByProcedure(@RequestParam(required = false) String procCode) {
         return ResponseEntity.ok(patientService.getPatientsByProcedure(procCode));
+    }
+
+    /** Every patient's source, stage, case value and next step, from the synced Open Dental data. */
+    @GetMapping("/pipeline")
+    public ResponseEntity<List<PatientPipelineService.PipelineRow>> getPipeline() {
+        return ResponseEntity.ok(pipelineService.pipeline());
     }
 
     @GetMapping("/procedure-codes")

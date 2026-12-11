@@ -57,6 +57,9 @@ class ApiPatientsControllerTest {
     @MockBean
     private PatientService patientService;
 
+    @MockBean
+    private com.clinic.opendental.service.Impl.PatientPipelineService pipelineService;
+
     // ================================================================
     // Test: GET /{patNum} returns the patient
     // ================================================================

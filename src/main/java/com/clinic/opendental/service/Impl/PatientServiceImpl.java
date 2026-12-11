@@ -80,29 +80,43 @@ public class PatientServiceImpl implements PatientService {
     @Transactional(readOnly = true)
     public List<PatientResponse> getPatientsByProcedure(String procCode) {
         UUID clinicId = resolveClinicId();
-        List<Long> patNums;
-        if (procCode == null || procCode.isBlank()) {
-            patNums = procedureLogRepository.findByIdClinicId(clinicId).stream()
-                    .map(pl -> pl.getPatNum()).filter(java.util.Objects::nonNull).distinct().toList();
-        } else {
-            patNums = procedureLogRepository.findByIdClinicIdAndProcCodeStartingWithIgnoreCase(clinicId, procCode).stream()
-                    .map(pl -> pl.getPatNum()).filter(java.util.Objects::nonNull).distinct().toList();
-        }
-        // Batch-load procedures for the clinic and group by patNum so each patient shows their actual procedure(s).
-        Map<Long, String> procByPatNum = procedureLogRepository.findByIdClinicId(clinicId).stream()
-                .filter(pl -> pl.getPatNum() != null && pl.getProcCode() != null)
-                .collect(Collectors.groupingBy(
-                        ProcedureLog::getPatNum,
-                        Collectors.mapping(ProcedureLog::getProcCode, Collectors.joining(", "))
-                ));
+        // With a procedure chosen, each patient lists only the matching procedures; otherwise all of theirs.
+        List<ProcedureLog> procedures = procCode == null || procCode.isBlank()
+                ? procedureLogRepository.findByIdClinicId(clinicId)
+                : procedureLogRepository.findByIdClinicIdAndProcCodeStartingWithIgnoreCase(clinicId, procCode);
+        Map<Long, String> procByPatNum = procedureDescriptions(procedures);
         return patientRepository.findByIdClinicId(clinicId).stream()
-                .filter(p -> patNums.contains(p.getId().getPatNum()))
+                .filter(p -> procByPatNum.containsKey(p.getId().getPatNum()))
                 .map(p -> {
                     PatientResponse resp = toPatientResponse(p);
                     resp.setProcedure(procByPatNum.getOrDefault(p.getId().getPatNum(), ""));
                     return resp;
                 })
                 .collect(Collectors.toList());
+    }
+
+    /**
+     * Each patient's procedures by description (the code when there is none), one per line,
+     * each listed once, most recent first.
+     */
+    static Map<Long, String> procedureDescriptions(List<ProcedureLog> procedures) {
+        return procedures.stream()
+                .filter(pl -> pl.getPatNum() != null)
+                .sorted(java.util.Comparator.comparing(ProcedureLog::getProcDate,
+                        java.util.Comparator.nullsLast(java.util.Comparator.reverseOrder())))
+                .collect(Collectors.groupingBy(
+                        ProcedureLog::getPatNum,
+                        Collectors.mapping(PatientServiceImpl::procedureLabel,
+                                Collectors.collectingAndThen(Collectors.toCollection(java.util.LinkedHashSet::new),
+                                        labels -> labels.stream().filter(s -> !s.isEmpty()).collect(Collectors.joining("\n"))))));
+    }
+
+    private static String procedureLabel(ProcedureLog pl) {
+        String descript = pl.getDescript() == null ? "" : pl.getDescript().trim();
+        if (!descript.isEmpty()) {
+            return Character.toUpperCase(descript.charAt(0)) + descript.substring(1);
+        }
+        return pl.getProcCode() == null ? "" : pl.getProcCode().trim();
     }
 
     @Override

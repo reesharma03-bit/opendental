@@ -25,15 +25,17 @@ import java.util.UUID;
 import java.util.regex.Pattern;
 
 /**
- * Read-only tools the AI Assistant may call. Every tool is a fixed, clinic-scoped query
- * over our database: the model never writes SQL, never changes data, and never sees
- * social security numbers. Results are capped so a single call stays small.
+ * Read-only tools the AI Assistant may call: fixed, clinic-scoped lookups, plus
+ * {@code run_sql} for open questions, where the model's own SELECT runs against views of this
+ * clinic's data only ({@link AssistantSql}). No tool changes data or shows social security
+ * numbers. Results are capped so a single call stays small.
  */
 @Component
 public class AssistantTools {
 
     static final int MAX_ROWS = 50;
-    private static final int MAX_RESULT_CHARS = 20_000;
+    /** Every result is re-sent on each later step of an answer, and AI providers limit text per minute. */
+    private static final int MAX_RESULT_CHARS = 8_000;
     private static final Pattern SENSITIVE_FIELD = Pattern.compile("(?i).*(ssn|password|secret|apikey|customerkey).*");
     private static final ObjectMapper JSON = new ObjectMapper();
 
@@ -55,16 +57,18 @@ public class AssistantTools {
     private final DashboardService dashboardService;
     private final ResourceRecordStore records;
     private final PermissionResolver permissionResolver;
+    private final AssistantSql sql;
     private final Map<String, Definition> definitions = new LinkedHashMap<>();
 
     public AssistantTools(JdbcTemplate jdbc, ClinicRepository clinicRepository,
                           DashboardService dashboardService, ResourceRecordStore records,
-                          PermissionResolver permissionResolver) {
+                          PermissionResolver permissionResolver, AssistantSql sql) {
         this.jdbc = jdbc;
         this.clinicRepository = clinicRepository;
         this.dashboardService = dashboardService;
         this.records = records;
         this.permissionResolver = permissionResolver;
+        this.sql = sql;
         register();
     }
 
@@ -88,7 +92,8 @@ public class AssistantTools {
         JsonNode tree = scrub(JSON.valueToTree(result));
         String text = tree.toString();
         return text.length() > MAX_RESULT_CHARS
-                ? text.substring(0, MAX_RESULT_CHARS) + "... [truncated: ask a narrower question]"
+                ? text.substring(0, MAX_RESULT_CHARS) + "... [truncated: aggregate with count/sum/group by, "
+                        + "select fewer columns, or ask a narrower question]"
                 : text;
     }
 
@@ -166,6 +171,30 @@ public class AssistantTools {
                         "limit", prop("integer", "Maximum rows (1-50). Defaults to 25.")),
                 List.of("resource"), null,
                 this::searchRecords);
+
+        add("describe_data",
+                "What data you can query with run_sql: the views and their columns, and every Open Dental record "
+                        + "type in od_records with how many records and patients it has. With 'resource', the fields of "
+                        + "that record type and an example record. Call this before writing SQL you're unsure about.",
+                Map.of("resource", prop("string", "An od_records type, e.g. 'allergies', 'diseases', 'payments', "
+                        + "'claims', 'recalls', 'commlogs', 'treatplans'. Leave out for the overview.")),
+                List.of(), null,
+                (clinicId, in, perms) -> text(in, "resource").isBlank()
+                        ? sql.describe(clinicId, perms)
+                        : sql.describeRecords(clinicId, perms, text(in, "resource").trim().toLowerCase()));
+
+        add("run_sql",
+                "Run one read-only PostgreSQL SELECT over this practice's data and get the rows back (at most "
+                        + AssistantSql.MAX_ROWS + "). Use it for counts, totals, averages, rankings, trends, comparisons "
+                        + "and any question the other tools can't answer, e.g. 'how many patients have allergies'. Views: "
+                        + "patients, appointments, procedure_logs, providers, operatories, schedules, documents, lab_cases, "
+                        + "pat_fields, and od_records (resource, record_key, pat_num, data jsonb, od_tstamp) for every other "
+                        + "Open Dental record type. Only this clinic's rows are visible. No schema names, comments or ';'. "
+                        + "If it returns an error, fix the query and try again.",
+                Map.of("sql", prop("string", "A single SELECT (or WITH ... SELECT) statement."),
+                        "purpose", prop("string", "In a few words, what the query works out.")),
+                List.of("sql"), null,
+                (clinicId, in, perms) -> sql.query(clinicId, perms, text(in, "sql")));
     }
 
     private void add(String name, String description, Map<String, Map<String, Object>> properties,
