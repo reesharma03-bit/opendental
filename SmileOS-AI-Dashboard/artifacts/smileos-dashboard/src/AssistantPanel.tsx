@@ -1,16 +1,37 @@
 import { Fragment, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from 'react';
-import { ArrowUp, CircleAlert, LoaderCircle, RotateCcw, ShieldCheck, Sparkles, UserRound, X } from 'lucide-react';
-import { askAssistant, getAssistantStatus, type AssistantPatient, type AssistantTurn } from './lib/backendAssistant';
+import { ArrowUp, CalendarDays, Check, CircleAlert, Copy, DollarSign, LoaderCircle, ShieldPlus, Users, RotateCcw, ShieldCheck, Sparkles, UserRound, X } from 'lucide-react';
+import AssistantTable from './AssistantTable';
+import { useAuth } from './auth/AuthContext';
+import { CLINIC_EVENT, chosenClinic } from './lib/backend';
+import { askAssistantStream, getAssistantStatus, loadConversation, saveConversation, type AssistantPatient, type AssistantTurn } from './lib/backendAssistant';
 
 type ChatTurn = AssistantTurn & { toolsUsed?: string[]; patients?: AssistantPatient[]; error?: boolean };
 
-const SUGGESTIONS = [
-  'Brief me on today',
-  'Which of today’s patients have allergies?',
-  'Show open insurance claims, oldest first',
-  'How much did we collect this week vs last week?',
-  'Is the sync with Open Dental healthy?',
+/** Starter questions, by topic; money and insurance only for roles that may see billing. */
+const SUGGESTION_GROUPS: { title: string; icon: ReactNode; billing?: boolean; questions: string[] }[] = [
+  { title: 'Today', icon: <CalendarDays size={12} />, questions: [
+    'Brief me on today',
+    'Which of today’s patients have allergies or medical alerts?',
+  ] },
+  { title: 'Patients', icon: <Users size={12} />, questions: [
+    'Which patients are overdue for a cleaning and have nothing booked?',
+    'How many new patients did we get each month this year?',
+  ] },
+  { title: 'Money', icon: <DollarSign size={12} />, billing: true, questions: [
+    'Collections by month for the last 6 months',
+    'Production by provider this month',
+    'Top 10 patients by unpaid balance',
+  ] },
+  { title: 'Insurance', icon: <ShieldPlus size={12} />, billing: true, questions: [
+    'Open insurance claims older than 30 days, oldest first',
+    'How many patients does each insurance carrier have?',
+  ] },
 ];
+
+/** The answer as plain text, for pasting into a note or an email. */
+function plainText(text: string) {
+  return text.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/`([^`]+)`/g, '$1').trim();
+}
 
 const TOOL_LABELS: Record<string, string> = {
   get_practice_overview: 'practice overview',
@@ -22,7 +43,12 @@ const TOOL_LABELS: Record<string, string> = {
   get_collections: 'payments',
   get_sync_status: 'sync status',
   search_records: 'synced records',
+  describe_data: 'available data',
+  run_sql: 'practice database',
 };
+
+/** A step the assistant reported while working; repeats of the same step are counted. */
+type Step = { text: string; count: number };
 
 /** **bold** inside a line. */
 function inline(text: string): ReactNode[] {
@@ -33,7 +59,11 @@ function inline(text: string): ReactNode[] {
 }
 
 /** Small Markdown subset (paragraphs, headings, lists, tables) rendered as elements — never as raw HTML. */
-function RichText({ text }: { text: string }) {
+function RichText({ text, patients = [], onOpenPatient }: {
+  text: string;
+  patients?: AssistantPatient[];
+  onOpenPatient: (patient: AssistantPatient) => void;
+}) {
   const lines = text.split('\n');
   const blocks: ReactNode[] = [];
   for (let i = 0; i < lines.length; i++) {
@@ -47,15 +77,7 @@ function RichText({ text }: { text: string }) {
         i++;
       }
       i--;
-      const [head, ...body] = rows;
-      blocks.push(
-        <div key={`t${i}`} className="my-2 overflow-x-auto rounded-lg border border-slate-200">
-          <table className="w-full border-collapse text-left text-[10.5px]">
-            <thead><tr className="bg-slate-50">{head?.map((c, j) => <th key={j} className="px-2 py-1.5 font-bold text-slate-600">{inline(c)}</th>)}</tr></thead>
-            <tbody>{body.map((r, k) => <tr key={k} className="border-t border-slate-100">{r.map((c, j) => <td key={j} className="px-2 py-1.5 text-slate-700">{inline(c)}</td>)}</tr>)}</tbody>
-          </table>
-        </div>,
-      );
+      blocks.push(<AssistantTable key={`t${i}`} rows={rows} patients={patients} onOpenPatient={onOpenPatient} renderCell={inline} />);
       continue;
     }
     if (/^\s*([-*•]|\d+[.)])\s+/.test(line)) {
@@ -85,12 +107,44 @@ export default function AssistantPanel({ open, onClose, onOpenPatient }: {
   onClose: () => void;
   onOpenPatient: (patient: AssistantPatient) => void;
 }) {
-  const [turns, setTurns] = useState<ChatTurn[]>([]);
+  const { user, can } = useAuth();
+  const [clinic, setClinic] = useState(chosenClinic());
+  const owner = `${user?.id ?? ''}|${clinic}`;
+  const [turns, setTurns] = useState<ChatTurn[]>(() => loadConversation<ChatTurn>(owner));
+  const [copied, setCopied] = useState<number | null>(null);
   const [draft, setDraft] = useState('');
   const [busy, setBusy] = useState(false);
+  const [steps, setSteps] = useState<Step[]>([]);
+  const [elapsed, setElapsed] = useState(0);
   const [configured, setConfigured] = useState<boolean | null>(null);
   const listRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+
+  // Each user and clinic has their own conversation; switching clinic shows that clinic's.
+  useEffect(() => {
+    const onClinic = () => setClinic(chosenClinic());
+    window.addEventListener(CLINIC_EVENT, onClinic);
+    return () => window.removeEventListener(CLINIC_EVENT, onClinic);
+  }, []);
+  const loadedFor = useRef(owner);
+  useEffect(() => {
+    if (loadedFor.current === owner) return;
+    loadedFor.current = owner;
+    setTurns(loadConversation<ChatTurn>(owner));
+  }, [owner]);
+  useEffect(() => {
+    if (loadedFor.current === owner) saveConversation(owner, turns);
+  }, [owner, turns]);
+
+  const copy = async (index: number, text: string) => {
+    try {
+      await navigator.clipboard.writeText(plainText(text));
+      setCopied(index);
+      window.setTimeout(() => setCopied((current) => (current === index ? null : current)), 1500);
+    } catch {
+      // clipboard blocked: nothing to do
+    }
+  };
 
   useEffect(() => {
     if (!open) return;
@@ -100,7 +154,15 @@ export default function AssistantPanel({ open, onClose, onOpenPatient }: {
 
   useEffect(() => {
     listRef.current?.scrollTo({ top: listRef.current.scrollHeight, behavior: 'smooth' });
-  }, [turns, busy]);
+  }, [turns, busy, steps]);
+
+  useEffect(() => {
+    if (!busy) return undefined;
+    const started = Date.now();
+    setElapsed(0);
+    const timer = window.setInterval(() => setElapsed(Math.floor((Date.now() - started) / 1000)), 1000);
+    return () => window.clearInterval(timer);
+  }, [busy]);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -116,10 +178,17 @@ export default function AssistantPanel({ open, onClose, onOpenPatient }: {
     setTurns(history);
     setDraft('');
     setBusy(true);
+    setSteps([]);
+    const onStep = (step: string) => setSteps((current) => {
+      const last = current[current.length - 1];
+      return last?.text === step
+        ? [...current.slice(0, -1), { text: step, count: last.count + 1 }]
+        : [...current, { text: step, count: 1 }];
+    });
     try {
       // Only answered turns go back as context; failed attempts are left out.
       const context = history.filter((t) => !t.error).map(({ role, text: t }) => ({ role, text: t }));
-      const answer = await askAssistant(context);
+      const answer = await askAssistantStream(context, onStep);
       setTurns((current) => [...current, { role: 'assistant', text: answer.answer, toolsUsed: answer.toolsUsed, patients: answer.patients }]);
     } catch (e) {
       setTurns((current) => [...current, { role: 'assistant', text: (e as Error).message, error: true }]);
@@ -159,9 +228,18 @@ export default function AssistantPanel({ open, onClose, onOpenPatient }: {
             <div>
               <p className="text-[12px] font-semibold text-slate-700">Ask about your practice in plain English.</p>
               <p className="mt-1 text-[10.5px] leading-5 text-slate-500">Schedules, patients and allergies, insurance claims, payments, or why something hasn’t reached Open Dental.</p>
-              <div className="mt-4 flex flex-col gap-2">
-                {SUGGESTIONS.map((s) => (
-                  <button key={s} type="button" onClick={() => void send(s)} disabled={busy || configured === false} data-testid={`button-ai-suggestion-${SUGGESTIONS.indexOf(s)}`} className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 text-left text-[11px] font-semibold text-slate-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50">{s}</button>
+              <div className="mt-4 space-y-3.5">
+                {SUGGESTION_GROUPS.filter((g) => !g.billing || can('BILLING_READ')).map((group) => (
+                  <section key={group.title} aria-label={group.title}>
+                    <p className="mb-1.5 flex items-center gap-1.5 text-[9.5px] font-bold uppercase tracking-wide text-slate-400">
+                      <span className="text-blue-600">{group.icon}</span>{group.title}
+                    </p>
+                    <div className="flex flex-col gap-1.5">
+                      {group.questions.map((s) => (
+                        <button key={s} type="button" onClick={() => void send(s)} disabled={busy || configured === false} data-testid="button-ai-suggestion" className="rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-left text-[11px] font-semibold text-slate-600 transition hover:border-blue-200 hover:bg-blue-50 hover:text-blue-700 disabled:opacity-50">{s}</button>
+                      ))}
+                    </div>
+                  </section>
                 ))}
               </div>
             </div>
@@ -172,7 +250,7 @@ export default function AssistantPanel({ open, onClose, onOpenPatient }: {
             <div key={index} className={`rounded-2xl rounded-bl-md border px-3.5 py-3 ${turn.error ? 'border-rose-200 bg-rose-50' : 'border-slate-200 bg-white'}`} data-testid={`ai-answer-${index}`}>
               {turn.error
                 ? <p className="flex gap-2 text-[11px] text-rose-700"><CircleAlert size={14} className="mt-0.5 shrink-0" />{turn.text}</p>
-                : <RichText text={turn.text} />}
+                : <RichText text={turn.text} patients={turn.patients} onOpenPatient={onOpenPatient} />}
               {!!turn.patients?.length && (
                 <div className="mt-2.5 flex flex-wrap gap-1.5 border-t border-slate-100 pt-2.5">
                   {turn.patients.map((p) => (
@@ -180,10 +258,38 @@ export default function AssistantPanel({ open, onClose, onOpenPatient }: {
                   ))}
                 </div>
               )}
-              {!!turn.toolsUsed?.length && <p className="mt-2 text-[9px] text-slate-400">Looked at: {turn.toolsUsed.map((t) => TOOL_LABELS[t] ?? t).join(', ')}</p>}
+              {!turn.error && (
+                <div className="mt-2 flex items-center gap-2">
+                  <p className="min-w-0 flex-1 text-[9px] text-slate-400">{turn.toolsUsed?.length ? `Looked at: ${turn.toolsUsed.map((t) => TOOL_LABELS[t] ?? t).join(', ')}` : ''}</p>
+                  <button type="button" onClick={() => void copy(index, turn.text)} data-testid={`button-ai-copy-${index}`} aria-label="Copy answer"
+                    className={`flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[9.5px] font-semibold transition ${copied === index ? 'text-emerald-600' : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700'}`}>
+                    {copied === index ? <Check size={11} /> : <Copy size={11} />}{copied === index ? 'Copied' : 'Copy'}
+                  </button>
+                </div>
+              )}
             </div>
           ))}
-          {busy && <p className="flex items-center gap-2 text-[11px] text-slate-500"><LoaderCircle size={14} className="animate-spin text-blue-600" /> Looking it up…</p>}
+          {busy && (
+            <div className="rounded-2xl rounded-bl-md border border-blue-100 bg-white px-3.5 py-3" role="status" data-testid="ai-progress">
+              <div className="mb-1.5 flex items-center justify-between">
+                <p className="text-[10px] font-bold uppercase tracking-wide text-blue-700">Working on it</p>
+                <p className="text-[9.5px] tabular-nums text-slate-400">{elapsed}s</p>
+              </div>
+              <ol className="space-y-1">
+                {(steps.length ? steps : [{ text: 'Sending your question', count: 1 }]).map((step, i, all) => {
+                  const current = i === all.length - 1;
+                  return (
+                    <li key={i} className={`flex items-center gap-2 text-[11px] ${current ? 'font-semibold text-slate-800' : 'text-slate-500'}`}>
+                      {current
+                        ? <LoaderCircle size={13} className="shrink-0 animate-spin text-blue-600" />
+                        : <Check size={13} className="shrink-0 text-emerald-600" />}
+                      <span>{step.text}{current ? '…' : ''}{step.count > 1 ? ` (${step.count}×)` : ''}</span>
+                    </li>
+                  );
+                })}
+              </ol>
+            </div>
+          )}
         </div>
 
         <form onSubmit={submit} className="border-t border-slate-200/80 bg-white px-4 pb-4 pt-3">

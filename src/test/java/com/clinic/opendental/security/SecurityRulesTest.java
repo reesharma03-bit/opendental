@@ -22,6 +22,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.Mockito.when;
+import static org.mockito.ArgumentMatchers.anyList;
+import static org.mockito.ArgumentMatchers.anySet;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -147,6 +151,46 @@ class SecurityRulesTest {
 
             mvc.perform(get("/api/dashboard/summary").cookie(session(Role.READ_ONLY, false))).andExpect(status().isOk());
             mvc.perform(get("/api/assistant/status").cookie(session(Role.FRONT_DESK, false))).andExpect(status().isOk());
+        }
+
+        @Test
+        @SuppressWarnings("unchecked")
+        void theAssistantStreamsItsStepsThenTheAnswer() throws Exception {
+            when(assistant.ask(anyList(), anySet(), any(java.util.function.Consumer.class))).thenAnswer(call -> {
+                java.util.function.Consumer<String> progress = call.getArgument(2);
+                progress.accept("Reading your question");
+                progress.accept("Searching the practice database");
+                return new AssistantService.Answer("42 patients.", java.util.List.of("run_sql"), java.util.List.of());
+            });
+
+            String body = mvc.perform(post("/api/assistant/stream").cookie(session(Role.FRONT_DESK, false))
+                            .contentType("application/json")
+                            .content("{\"messages\":[{\"role\":\"user\",\"text\":\"How many?\"}]}"))
+                    .andExpect(status().isOk())
+                    .andExpect(content().contentTypeCompatibleWith("application/x-ndjson"))
+                    .andExpect(header().string("X-Accel-Buffering", "no"))
+                    .andReturn().getResponse().getContentAsString();
+
+            java.util.List<String> lines = body.lines().toList();
+            assertThat(lines).hasSize(3);
+            assertThat(lines.get(0)).contains("\"type\":\"step\"", "Reading your question");
+            assertThat(lines.get(1)).contains("Searching the practice database");
+            assertThat(lines.get(2)).contains("\"type\":\"answer\"", "42 patients.", "run_sql");
+        }
+
+        @Test
+        @SuppressWarnings("unchecked")
+        void aStreamedFailureIsSentAsAnErrorEvent() throws Exception {
+            when(assistant.ask(anyList(), anySet(), any(java.util.function.Consumer.class))).thenThrow(
+                    new com.clinic.opendental.exception.ApiException(org.springframework.http.HttpStatus.TOO_MANY_REQUESTS, "The AI service is busy."));
+
+            String body = mvc.perform(post("/api/assistant/stream").cookie(session(Role.FRONT_DESK, false))
+                            .contentType("application/json")
+                            .content("{\"messages\":[{\"role\":\"user\",\"text\":\"Hi\"}]}"))
+                    .andExpect(status().isOk())
+                    .andReturn().getResponse().getContentAsString();
+
+            assertThat(body.trim()).contains("\"type\":\"error\"", "The AI service is busy.", "429");
         }
 
         @Test

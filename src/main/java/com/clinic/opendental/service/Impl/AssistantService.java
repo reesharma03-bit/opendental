@@ -28,6 +28,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Consumer;
 
 /**
  * The dashboard's AI Assistant: answers staff questions about the practice using a
@@ -87,7 +88,10 @@ public class AssistantService {
             - If a tool says the user's role doesn't allow something, tell them it's outside their access.
             - Answer briefly and concretely for busy clinic staff: lead with the answer, then the details. Use \
             short lists or small tables when listing people or appointments. Mention patients as \
-            "Name (#PatNum)".
+            "Name (#PatNum)"; in a table of patients, put "Name (#PatNum)" in the first column.
+            - When comparing numbers across months, weeks, providers, categories or other groups, give them as a \
+            Markdown table with the group in the first column and plain numbers (no currency signs) in the others, \
+            in time order for dates. The dashboard draws a chart from such tables.
             - Amounts are in the practice's currency; show them as plain numbers with two decimals.
             - This is patient health information: only include what the question needs. Never reveal social \
             security numbers or other identifiers that weren't asked for.
@@ -153,6 +157,14 @@ public class AssistantService {
     }
 
     public Answer ask(List<Turn> history, Set<Permission> permissions) {
+        return ask(history, permissions, step -> { });
+    }
+
+    /**
+     * Answers like {@link #ask(List, Set)}, telling {@code progress} what it is doing as it goes
+     * ("Searching the practice database"), in plain words for the person waiting.
+     */
+    public Answer ask(List<Turn> history, Set<Permission> permissions, Consumer<String> progress) {
         if (!configured()) {
             throw new ApiException(HttpStatus.SERVICE_UNAVAILABLE,
                     "The AI Assistant is not set up yet. Set ASSISTANT_API_KEY on the backend and restart it.");
@@ -164,7 +176,8 @@ public class AssistantService {
         long started = System.currentTimeMillis();
 
         for (int round = 0; round <= MAX_TOOL_ROUNDS; round++) {
-            JsonNode choice = complete(messages, toolDefinitions).path("choices").path(0);
+            progress.accept(round == 0 ? "Reading your question" : "Working out the answer");
+            JsonNode choice = complete(messages, toolDefinitions, progress).path("choices").path(0);
             JsonNode message = choice.path("message");
             String finish = choice.path("finish_reason").asText("stop");
             JsonNode calls = message.path("tool_calls");
@@ -184,6 +197,7 @@ public class AssistantService {
             assistantTurn.set("tool_calls", calls);
             for (JsonNode call : calls) {
                 String name = call.path("function").path("name").asText();
+                progress.accept(stepLabel(name, call.path("function").path("arguments").asText("{}")));
                 ObjectNode result = messages.addObject();
                 result.put("role", "tool");
                 result.put("tool_call_id", call.path("id").asText());
@@ -202,7 +216,7 @@ public class AssistantService {
      * {@value #MAX_RATE_LIMIT_WAIT_SECONDS}s is sat out and the call retried. A failure on the
      * provider's side is retried too, after a short wait.
      */
-    private JsonNode complete(ArrayNode messages, List<Map<String, Object>> toolDefinitions) {
+    private JsonNode complete(ArrayNode messages, List<Map<String, Object>> toolDefinitions, Consumer<String> progress) {
         int outages = 0;
         for (int attempt = 0; ; ) {
             try {
@@ -212,6 +226,7 @@ public class AssistantService {
                     throw new ApiException(HttpStatus.BAD_GATEWAY, "The AI service is having trouble right now ("
                             + e.code + "). Please try again in a minute.");
                 }
+                progress.accept("The AI service had a hiccup, trying again");
                 sleep(OUTAGE_WAITS_SECONDS[outages++]);
             } catch (RateLimited e) {
                 if (e.daily) {
@@ -224,9 +239,37 @@ public class AssistantService {
                             + "is reached). Please try again in " + Math.max(1, (long) Math.ceil(wait)) + " seconds.");
                 }
                 attempt++;
+                progress.accept("The AI service is busy, waiting " + Math.max(1, (long) Math.ceil(wait)) + " seconds");
                 sleep(wait);
             }
         }
+    }
+
+    private static final Map<String, String> STEP_LABELS = Map.ofEntries(
+            Map.entry("get_practice_overview", "Looking at today's figures"),
+            Map.entry("get_schedule", "Checking the schedule"),
+            Map.entry("find_patients", "Finding the patient"),
+            Map.entry("get_patient_summary", "Reading the patient's record"),
+            Map.entry("find_patients_with_allergy", "Checking allergies"),
+            Map.entry("get_open_claims", "Checking insurance claims"),
+            Map.entry("get_collections", "Adding up payments"),
+            Map.entry("get_sync_status", "Checking the Open Dental sync"),
+            Map.entry("search_records", "Searching synced records"),
+            Map.entry("describe_data", "Checking what data is available"),
+            Map.entry("run_sql", "Searching the practice database"));
+
+    /** What a tool call is doing, for the person waiting (never the SQL or other arguments, except a record type). */
+    static String stepLabel(String tool, String arguments) {
+        if ("describe_data".equals(tool)) {
+            try {
+                String resource = JSON.readTree(arguments == null || arguments.isBlank() ? "{}" : arguments)
+                        .path("resource").asText("").trim().toLowerCase(Locale.ROOT);
+                if (resource.matches("[a-z]{1,40}")) return "Checking the fields of " + resource;
+            } catch (JsonProcessingException ignored) {
+                // fall through to the general label
+            }
+        }
+        return STEP_LABELS.getOrDefault(tool, "Looking it up");
     }
 
     /** The provider, or the host running the model, failed to answer: worth trying again. */

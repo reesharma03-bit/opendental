@@ -69,6 +69,29 @@ export function chooseClinic(code: string | null) {
 export const AUTH_EVENT = 'smileos:auth';
 export type AuthEventDetail = { reason: 'signed-out' | 'password-change'; message: string };
 
+/** Turns a failed response into an Error with the backend's message (and tells the app about ended sessions). */
+export async function failure(res: Response, path: string): Promise<never> {
+  let message = `Request failed (${res.status})`;
+  let code = '';
+  const text = await res.text();
+  if (text.trim()) {
+    try {
+      const data = JSON.parse(text) as string | { message?: string; error?: string; code?: string };
+      message = typeof data === 'string' ? data : data.message ?? data.error ?? message;
+      code = typeof data === 'string' ? '' : data.code ?? '';
+    } catch {
+      message = `${message}: ${text.slice(0, 1000)}`;
+    }
+  }
+  const isSignIn = path.startsWith('/api/auth/login');
+  if (res.status === 401 && !isSignIn) {
+    window.dispatchEvent(new CustomEvent<AuthEventDetail>(AUTH_EVENT, { detail: { reason: 'signed-out', message } }));
+  } else if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
+    window.dispatchEvent(new CustomEvent<AuthEventDetail>(AUTH_EVENT, { detail: { reason: 'password-change', message } }));
+  }
+  throw new Error(message);
+}
+
 export async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(`${BACKEND_URL}${path}`, {
     ...init,
@@ -80,27 +103,7 @@ export async function request<T>(path: string, init?: RequestInit): Promise<T> {
       ...(init?.headers ?? {}),
     },
   });
-  if (!res.ok) {
-    let message = `Request failed (${res.status})`;
-    let code = '';
-    const text = await res.text();
-    if (text.trim()) {
-      try {
-        const data = JSON.parse(text) as string | { message?: string; error?: string; code?: string };
-        message = typeof data === 'string' ? data : data.message ?? data.error ?? message;
-        code = typeof data === 'string' ? '' : data.code ?? '';
-      } catch {
-        message = `${message}: ${text.slice(0, 1000)}`;
-      }
-    }
-    const isSignIn = path.startsWith('/api/auth/login');
-    if (res.status === 401 && !isSignIn) {
-      window.dispatchEvent(new CustomEvent<AuthEventDetail>(AUTH_EVENT, { detail: { reason: 'signed-out', message } }));
-    } else if (res.status === 403 && code === 'PASSWORD_CHANGE_REQUIRED') {
-      window.dispatchEvent(new CustomEvent<AuthEventDetail>(AUTH_EVENT, { detail: { reason: 'password-change', message } }));
-    }
-    throw new Error(message);
-  }
+  if (!res.ok) await failure(res, path);
   if (res.status === 204) return undefined as T;
   const text = await res.text();
   return text ? (JSON.parse(text) as T) : (undefined as T);

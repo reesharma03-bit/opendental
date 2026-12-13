@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { AUTH_EVENT, type AuthEventDetail } from '../lib/backend';
+import { forgetConversation } from '../lib/backendAssistant';
 import { getMe, signOut as apiSignOut, type Permission, type SignedInUser } from '../lib/backendAuth';
 import { chooseClinic, chosenClinic } from '../lib/backend';
 import { resetCapabilities } from '../lib/databaseResources';
@@ -31,6 +32,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       const { reason, message } = (event as CustomEvent<AuthEventDetail>).detail;
       if (reason === 'signed-out') {
         resetCapabilities();
+        forgetConversation();
         setUser(null);
         setNotice(message);
       } else {
@@ -45,6 +47,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // A new sign-in starts on the default clinic (Admins choose one with the clinic switcher).
     if (chosenClinic()) chooseClinic(null);
     resetCapabilities();
+    forgetConversation();
     setNotice('');
     setUser(next);
   }, []);
@@ -55,6 +58,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       chooseClinic(null);
       resetCapabilities();
+      forgetConversation();
       setNotice('You have signed out.');
       setUser(null);
     }

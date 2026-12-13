@@ -153,6 +153,31 @@ class AssistantTest {
     }
 
     @Test
+    void progressIsReportedInPlainWordsWithoutTheSql() {
+        RestTemplate http = new RestTemplate();
+        MockRestServiceServer router = MockRestServiceServer.bindTo(http).build();
+        router.expect(requestTo("https://router.test/v1/chat/completions")).andRespond(withSuccess("""
+                {"choices":[{"finish_reason":"tool_calls","message":{"role":"assistant","content":null,
+                 "tool_calls":[{"id":"c1","type":"function","function":{"name":"describe_data","arguments":"{\\"resource\\":\\"Allergies\\"}"}},
+                               {"id":"c2","type":"function","function":{"name":"run_sql","arguments":"{\\"sql\\":\\"SELECT secret_column\\"}"}}]}}]}
+                """, MediaType.APPLICATION_JSON));
+        router.expect(requestTo("https://router.test/v1/chat/completions")).andRespond(withStatus(HttpStatus.BAD_GATEWAY));
+        router.expect(requestTo("https://router.test/v1/chat/completions")).andRespond(withSuccess(
+                "{\"choices\":[{\"finish_reason\":\"stop\",\"message\":{\"content\":\"12 patients.\"}}]}", MediaType.APPLICATION_JSON));
+        List<String> steps = new java.util.ArrayList<>();
+
+        recordingWaits(http, new java.util.ArrayList<>())
+                .ask(List.of(new AssistantService.Turn("user", "Allergies?")), Role.ADMIN.permissions(), steps::add);
+
+        assertThat(steps).containsExactly("Reading your question", "Checking the fields of allergies",
+                "Searching the practice database", "Working out the answer", "The AI service had a hiccup, trying again");
+        assertThat(String.join(" ", steps)).doesNotContain("SELECT", "secret_column");
+        assertThat(AssistantService.stepLabel("describe_data", "{\"resource\":\"x'; drop\"}")).isEqualTo("Checking what data is available");
+        assertThat(AssistantService.stepLabel("new_tool", "{}")).isEqualTo("Looking it up");
+        router.verify();
+    }
+
+    @Test
     void aRejectedKeyIsReportedClearly() {
         RestTemplate http = new RestTemplate();
         MockRestServiceServer groq = MockRestServiceServer.bindTo(http).build();
