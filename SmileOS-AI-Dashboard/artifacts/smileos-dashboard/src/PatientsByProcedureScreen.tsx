@@ -304,7 +304,7 @@ export default function PatientsByProcedureScreen() {
                     <span className="text-[11px] text-slate-600">{row.nextStep}</span>
                   </td>
                   <td className="sticky right-0 z-10 bg-white px-5 py-3 text-right shadow-[-8px_0_10px_rgba(15,23,42,.04)] sm:px-6">
-                    <button type="button" onClick={() => { setOpenRecord(toWorkspacePatient(row)); window.scrollTo({ top: 0, behavior: 'smooth' }); }} data-testid={`button-open-record-${row.patNum}`} aria-label={`Open record for ${row.name}`} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 text-[10px] font-semibold text-blue-700 transition hover:bg-blue-100">
+                    <button type="button" onClick={() => { setOpenRecord(toWorkspacePatient(row)); }} data-testid={`button-open-record-${row.patNum}`} aria-label={`Open record for ${row.name}`} className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-2.5 text-[10px] font-semibold text-blue-700 transition hover:bg-blue-100">
                       <FileText size={12} /> View
                     </button>
                   </td>

@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import {
   Activity, AlertTriangle, CalendarDays, Check, CircleAlert, FileText, HeartPulse, Image,
   ShieldAlert, Stethoscope, Wallet, X,
@@ -67,6 +67,18 @@ function useSection<T>(load: () => Promise<T>, active: boolean): { data: T | nul
 export default function PatientWorkspace({ patient, onClose }: { patient: WorkspacePatient; onClose: () => void }) {
   const [activeTab, setActiveTab] = useState<TabId>('profile');
   const p = patient.patNum;
+  const sectionRef = useRef<HTMLElement>(null);
+
+  // Opening a record (View / Record) brings it into view wherever the page is scrolled to, and moves
+  // keyboard and screen-reader focus to it. Each click passes a new patient object, so clicking View again
+  // for the same patient after scrolling away brings the record back too.
+  useEffect(() => {
+    const section = sectionRef.current;
+    if (!section) return;
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    section.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+    section.focus({ preventScroll: true });
+  }, [patient]);
   const on = (id: TabId) => activeTab === id;
   const loadingLabel = `Loading ${(tabs.find((t) => t.id === activeTab)?.label ?? 'record').toLowerCase()}`;
 
@@ -113,7 +125,7 @@ export default function PatientWorkspace({ patient, onClose }: { patient: Worksp
   }), on('chart'));
 
   return (
-    <section className="mb-6 overflow-hidden rounded-xl border border-blue-200 bg-white shadow-[0_8px_24px_rgba(37,99,235,.08)]" data-testid="patient-workspace">
+    <section ref={sectionRef} tabIndex={-1} aria-label={`Patient record: ${patient.name}`} className="mb-6 scroll-mt-[88px] overflow-hidden rounded-xl border border-blue-200 bg-white shadow-[0_8px_24px_rgba(37,99,235,.08)] focus:outline-none" data-testid="patient-workspace">
       <header className="flex flex-col gap-3 border-b border-blue-100 bg-blue-50/55 px-5 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">
         <div className="flex items-center gap-3">
           <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-blue-100 text-sm font-bold text-blue-800">{patient.initials}</span>
