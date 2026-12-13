@@ -8,6 +8,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.web.client.HttpClientErrorException;
+import java.util.Locale;
 import org.springframework.transaction.PlatformTransactionManager;
 import org.springframework.transaction.support.TransactionTemplate;
 
@@ -143,6 +144,13 @@ public class ResourceMirrorService {
     static final Map<String, String> NEEDS_ANY = Map.of("discountplansubs", "/discountplans");
 
     /**
+     * Per-patient resources that newer Open Dental versions also list in one call (PatNum
+     * optional: allergies from 26.1.15, medicationpats from 25.4.14). The one call is tried
+     * first; an older version answers 400 "PatNum is required" and the patients are asked.
+     */
+    static final java.util.Set<String> LIST_WHEN_ALLOWED = java.util.Set.of("allergies", "medicationpats");
+
+    /**
      * Which parents a per-patient / per-appointment resource is fetched for. Open Dental
      * allows about one call per second, so calling it for every patient every night does
      * not fit in a night for a large practice.
@@ -260,6 +268,8 @@ public class ResourceMirrorService {
                         progress.records = counter.records;
                     });
                 }
+            } else if (!partial && LIST_WHEN_ALLOWED.contains(resource.resource()) && listedInOneCall(clinic, resource, counter, progress)) {
+                // read whole, like a list: nothing narrows what is removed below
             } else {
                 List<Long> all = clinicHasAny(clinic, resource) ? parentIds(clinic, resource, scope) : List.of();
                 parents = partial ? all.stream().filter(id -> id > progress.startAfterParent).toList() : all;
@@ -292,6 +302,15 @@ public class ResourceMirrorService {
             progress.stopped = true;
             return new Result(resource.resource(), counter.records, counter.failedCalls, "stopped",
                     counter.inserted, counter.updated, 0, counter.latestChange);
+        } catch (HttpClientErrorException.NotFound e) {
+            if (!notInThisVersion(e)) {
+                log.warn("Syncing {} for clinic {} failed: {}", resource.resource(), clinic.getClinicCode(), e.getMessage());
+                return new Result(resource.resource(), counter.records, counter.failedCalls + 1, e.getMessage(),
+                        counter.inserted, counter.updated, 0, counter.latestChange);
+            }
+            // Not a failure: there is nothing to read until the practice updates Open Dental. Nothing is removed.
+            log.info("{} is not offered by clinic {}'s Open Dental version yet; skipped", resource.resource(), clinic.getClinicCode());
+            return new Result(resource.resource(), 0, 0, null);
         } catch (Exception e) {
             log.warn("Syncing {} for clinic {} failed: {}", resource.resource(), clinic.getClinicCode(), e.getMessage());
             return new Result(resource.resource(), counter.records, counter.failedCalls + 1, e.getMessage(),
@@ -522,6 +541,43 @@ public class ResourceMirrorService {
             progress.parentsDone++;
             progress.records = counter.records;
         }
+    }
+
+    /**
+     * Reads a {@link #LIST_WHEN_ALLOWED} resource in one paged call. False, with nothing read,
+     * when this Open Dental version still requires a PatNum: it is then asked per patient.
+     */
+    private boolean listedInOneCall(Clinic clinic, Resource resource, Counter counter, Progress progress) {
+        try {
+            forEachPage(clinic, resource.path(), Map.of(), rows -> {
+                if (progress.stop.getAsBoolean()) throw new Stopped();
+                save(clinic, resource, rows, null, counter);
+                progress.records = counter.records;
+            });
+            return true;
+        } catch (HttpClientErrorException.BadRequest e) {
+            if (!patientRequired(e)) throw e;
+            log.info("{} (clinic {}): this Open Dental version needs a PatNum; reading per patient",
+                    resource.resource(), clinic.getClinicCode());
+            return false;
+        }
+    }
+
+    /** Open Dental's answer to a list call without PatNum on versions where it is still required. */
+    static boolean patientRequired(org.springframework.web.client.HttpStatusCodeException e) {
+        String body = e.getResponseBodyAsString();
+        return e.getStatusCode().value() == 400 && body != null && body.toLowerCase(Locale.ROOT).contains("patnum is required");
+    }
+
+    /**
+     * Open Dental's answer for a resource its version doesn't have yet (404 "guardians is not a
+     * valid resource."; guardians, patrestrictions and deposits arrived in 25.4). Retrying
+     * won't help until the practice updates Open Dental.
+     */
+    static boolean notInThisVersion(org.springframework.web.client.HttpStatusCodeException e) {
+        String body = e.getResponseBodyAsString();
+        return e.getStatusCode().value() == 404 && body != null
+                && body.toLowerCase(Locale.ROOT).contains("is not a valid resource");
     }
 
     /** Fetched per patient or per appointment: the resources a RECENT run narrows down. */

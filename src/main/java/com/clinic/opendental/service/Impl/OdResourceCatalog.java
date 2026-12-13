@@ -62,12 +62,10 @@ final class OdResourceCatalog {
     /** One paged list call each. Synced on every resource sync. */
     static final List<Resource> LISTS = List.of(
             // Patients & families
-            list("allergies", "AllergyNum"),
             list("allergydefs", "AllergyDefNum"),
             list("diseasedefs", "DiseaseDefNum"),
             list("diseases", "DiseaseNum"),
             list("guardians", "GuardianNum"),
-            list("medicationpats", "MedicationPatNum"),
             list("medications", "MedicationNum"),
             list("patientnotes", "PatNum"),
             list("patfielddefs", "PatFieldDefNum"),
@@ -155,6 +153,11 @@ final class OdResourceCatalog {
      * resource's parent is synced before it.
      */
     static final List<Resource> PER_PARENT = List.of(
+            // Open Dental lists these in one call only from 26.1.15 (allergies) / 25.4.14 (medicationpats);
+            // older versions answer "PatNum is required". The mirror tries the one call first
+            // (ResourceMirrorService.LIST_WHEN_ALLOWED) and asks per patient when it is refused.
+            perParent("allergies", "/allergies", "AllergyNum", PATIENTS, "PatNum"),
+            perParent("medicationpats", "/medicationpats", "MedicationPatNum", PATIENTS, "PatNum"),
             perParent("patientraces", "/patientraces", "PatientRaceNum", PATIENTS, "PatNum"),
             perParent("popups", "/popups", "PopupNum", PATIENTS, "PatNum"),
             perParent("discountplansubs", "/discountplansubs", "DiscountSubNum", PATIENTS, "PatNum"),

@@ -95,6 +95,7 @@ class ResourceMirrorServiceTest {
         Resource allergies = new Resource("allergies", "/allergies", "AllergyNum", OdResourceCatalog.PATIENTS, "PatNum");
         when(jdbc.queryForList(startsWith("SELECT pat_num FROM patients"), eq(Long.class), any()))
                 .thenReturn(List.of(7L, 8L));
+        when(client.getRaw(eq("/allergies"), eq(Map.of()), any(), any())).thenThrow(patNumRequired()); // older Open Dental
         when(client.getRaw(eq("/allergies"), eq(Map.of("PatNum", "7")), any(), any()))
                 .thenReturn(array(JSON.createObjectNode().put("AllergyNum", 70)));
         when(client.getRaw(eq("/allergies"), eq(Map.of("PatNum", "8")), any(), any()))
@@ -107,6 +108,64 @@ class ResourceMirrorServiceTest {
         Object[] row = savedRows(1).get(0);
         assertThat(row[3]).isEqualTo("70");
         assertThat(row[4]).isEqualTo(7L); // pat_num from the patient queried
+    }
+
+    @Test
+    void newerOpenDentalListsAllergiesInOneCallInsteadOfPerPatient() {
+        Resource allergies = OdResourceCatalog.find("allergies");
+        when(client.getRaw(eq("/allergies"), eq(Map.of()), any(), any()))
+                .thenReturn(array(JSON.createObjectNode().put("AllergyNum", 70).put("PatNum", 7)));
+
+        ResourceMirrorService.Result result = service.sync(CLINIC, allergies, RUN_START, ResourceMirrorService.Scope.RECENT);
+
+        assertThat(result.ok()).isTrue();
+        assertThat(result.records()).isEqualTo(1);
+        assertThat(savedRows(1).get(0)[4]).isEqualTo(7L); // pat_num from the row
+        verify(client, never()).getRaw(eq("/allergies"), eq(Map.of("PatNum", "7")), any(), any());
+        verify(jdbc, never()).queryForList(contains("FROM patients"), eq(Long.class), any());
+        // A whole read: everything Open Dental no longer has is removed, not just for some patients.
+        verify(jdbc).update(startsWith("DELETE FROM od_resource_records"), eq(CLINIC.getId()), eq("allergies"), eq(RUN_START), any(UUID.class));
+    }
+
+    @Test
+    void anotherRefusalOfTheOneCallIsAFailureNotAPerPatientRun() {
+        Resource medications = OdResourceCatalog.find("medicationpats");
+        when(client.getRaw(eq("/medicationpats"), eq(Map.of()), any(), any())).thenThrow(
+                HttpClientErrorException.create(HttpStatus.BAD_REQUEST, "Bad Request", HttpHeaders.EMPTY,
+                        "\"Offset is invalid.\"".getBytes(), null));
+
+        ResourceMirrorService.Result result = service.sync(CLINIC, medications, RUN_START);
+
+        assertThat(result.ok()).isFalse();
+        verify(jdbc, never()).queryForList(contains("FROM patients"), eq(Long.class), any());
+    }
+
+    @Test
+    void aScreenThisOpenDentalVersionDoesNotHaveIsSkippedNotFailed() {
+        Resource guardians = OdResourceCatalog.find("guardians");
+        when(client.getRaw(eq("/guardians"), anyMap(), any(), any())).thenThrow(
+                HttpClientErrorException.create(HttpStatus.NOT_FOUND, "Not Found", HttpHeaders.EMPTY,
+                        "\"guardians is not a valid resource.\"".getBytes(), null));
+
+        ResourceMirrorService.Result result = service.sync(CLINIC, guardians, RUN_START);
+
+        assertThat(result.ok()).isTrue();
+        assertThat(result.records()).isZero();
+        verify(jdbc, never()).update(startsWith("DELETE FROM od_resource_records"), any(), any(), any(), any());
+    }
+
+    @Test
+    void anyOtherNotFoundOnAListIsStillAFailure() {
+        Resource claims = new Resource("claims", "/claims", "ClaimNum", null, null);
+        when(client.getRaw(eq("/claims"), anyMap(), any(), any()))
+                .thenThrow(HttpClientErrorException.create(HttpStatus.NOT_FOUND, "Not Found", HttpHeaders.EMPTY, new byte[0], null));
+
+        assertThat(service.sync(CLINIC, claims, RUN_START).ok()).isFalse();
+    }
+
+    private static HttpClientErrorException patNumRequired() {
+        return HttpClientErrorException.create(HttpStatus.BAD_REQUEST, "Bad Request", HttpHeaders.EMPTY,
+                "\"PatNum is required.\"".getBytes(), null);
     }
 
     @Test
@@ -150,14 +209,14 @@ class ResourceMirrorServiceTest {
 
     @Test
     void stoppedPartWayKeepsEverythingAndContinuesAfterTheLastPatientDone() {
-        Resource allergies = new Resource("allergies", "/allergies", "AllergyNum", OdResourceCatalog.PATIENTS, "PatNum");
+        Resource popups = new Resource("popups", "/popups", "PopupNum", OdResourceCatalog.PATIENTS, "PatNum");
         when(jdbc.queryForList(startsWith("SELECT pat_num FROM patients"), eq(Long.class), any()))
                 .thenReturn(List.of(7L, 8L, 9L));
-        when(client.getRaw(eq("/allergies"), any(), any(), any())).thenReturn(array());
+        when(client.getRaw(eq("/popups"), any(), any(), any())).thenReturn(array());
 
         ResourceMirrorService.Progress[] holder = new ResourceMirrorService.Progress[1];
         holder[0] = new ResourceMirrorService.Progress(() -> holder[0].parentsDone >= 1, null); // e.g. disconnected
-        ResourceMirrorService.Result stopped = service.sync(CLINIC, allergies, RUN_START, ResourceMirrorService.Scope.ALL, holder[0]);
+        ResourceMirrorService.Result stopped = service.sync(CLINIC, popups, RUN_START, ResourceMirrorService.Scope.ALL, holder[0]);
 
         assertThat(holder[0].stopped).isTrue();
         assertThat(holder[0].lastParent).isEqualTo(7L);
@@ -166,13 +225,13 @@ class ResourceMirrorServiceTest {
 
         clearInvocations(client);
         ResourceMirrorService.Progress next = new ResourceMirrorService.Progress(() -> false, 7L);
-        ResourceMirrorService.Result rest = service.sync(CLINIC, allergies, RUN_START, ResourceMirrorService.Scope.ALL, next);
+        ResourceMirrorService.Result rest = service.sync(CLINIC, popups, RUN_START, ResourceMirrorService.Scope.ALL, next);
 
         assertThat(rest.ok()).isTrue();
         assertThat(next.parentsDone).isEqualTo(3);
         assertThat(next.parentsTotal).isEqualTo(3);
-        verify(client, never()).getRaw(eq("/allergies"), eq(Map.of("PatNum", "7")), any(), any());
-        verify(client).getRaw(eq("/allergies"), eq(Map.of("PatNum", "9")), any(), any());
+        verify(client, never()).getRaw(eq("/popups"), eq(Map.of("PatNum", "7")), any(), any());
+        verify(client).getRaw(eq("/popups"), eq(Map.of("PatNum", "9")), any(), any());
         // Only what belongs to the patients visited now may be removed.
         verify(jdbc).update(contains("pat_num = ANY"), any(), any(), any(), any(), eq("{8,9}"));
     }
