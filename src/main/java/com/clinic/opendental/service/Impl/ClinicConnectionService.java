@@ -825,7 +825,37 @@ public class ClinicConnectionService {
         if (publicUrl.isEmpty()) {
             return "Waiting for SmileOS's public address (PUBLIC_API_URL): Open Dental must be able to reach it over the internet.";
         }
+        // Open Dental's subscriptions are shared by every SmileOS that connects to the practice, and each
+        // re-points them to its own address: a developer's PC (localhost) must never take them over from
+        // the server. Only a practice reached on this machine / network (Local or Service API) can use one.
+        if (localAddress(publicUrl) && !localAddress(clinic.getBaseUrl())) {
+            return "SmileOS's address (" + publicUrl + ") is only reachable on this computer or network, and this practice "
+                    + "connects over the internet, so Open Dental couldn't deliver to it. Webhooks are left as they are; "
+                    + "set PUBLIC_API_URL to the public HTTPS address on the server that should receive them.";
+        }
         return null;
+    }
+
+    /** localhost, 127.x, 10.x, 172.16–31.x, 192.168.x, *.local and the like: not reachable from the internet. */
+    static boolean localAddress(String url) {
+        if (url == null || url.isBlank()) return false;
+        String host;
+        try {
+            host = java.net.URI.create(url.trim()).getHost();
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+        if (host == null) return false;
+        host = host.toLowerCase(java.util.Locale.ROOT).replaceAll("^\\[|]$", "");
+        if (host.equals("localhost") || host.endsWith(".localhost") || host.endsWith(".local")) return true;
+        if (host.contains(":")) { // IPv6: loopback, unique-local, link-local
+            return host.equals("::1") || host.startsWith("fc") || host.startsWith("fd") || host.startsWith("fe80");
+        }
+        if (!host.matches("[0-9.]+")) return false; // a name, e.g. smileos.bucktoothmarketing.com
+        if (host.equals("0.0.0.0") || host.startsWith("127.") || host.startsWith("10.") || host.startsWith("192.168.")
+                || host.startsWith("169.254.")) return true;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("^172\\.(\\d+)\\.").matcher(host);
+        return m.find() && Integer.parseInt(m.group(1)) >= 16 && Integer.parseInt(m.group(1)) <= 31;
     }
 
     private Webhook stateOf(String event, JsonNode sub, boolean changed) {

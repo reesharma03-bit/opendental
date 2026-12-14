@@ -103,14 +103,14 @@ class ClinicConnectionServiceTest {
         when(jdbc.queryForList(anyString(), eq(String.class), any())).thenThrow(new RuntimeException("no clinic_webhooks table"));
         when(client.getRaw(eq("/subscriptions"), any(), any(), any())).thenReturn(JSON.createArrayNode());
 
-        List<ClinicConnectionService.Webhook> result = service("dev", "http://localhost:8080").setUpWebhooks(CLINIC);
+        List<ClinicConnectionService.Webhook> result = service("dev", "https://smileos.example.com").setUpWebhooks(CLINIC);
 
         assertThat(result).allMatch(w -> w.state().equals("ok"));
         // Blank means every computer on Open Dental before 26.2.1 ("All Workstations" would never fire there).
         verify(client, times(result.size())).sendRaw(eq(HttpMethod.POST), eq("/subscriptions"),
                 argThat(body -> body instanceof Map<?, ?> m && "".equals(m.get("Workstation"))), any(), any());
         verify(client).sendRaw(eq(HttpMethod.POST), eq("/subscriptions"), argThat(body -> body instanceof Map<?, ?> m
-                && "http://localhost:8080/api/webhooks/opendental/patient".equals(m.get("EndPointUrl"))), any(), any());
+                && "https://smileos.example.com/api/webhooks/opendental/patient".equals(m.get("EndPointUrl"))), any(), any());
     }
 
     @Test
@@ -122,7 +122,7 @@ class ClinicConnectionServiceTest {
                 .thenThrow(HttpClientErrorException.create(HttpStatus.BAD_REQUEST, "Bad Request", null,
                         "Workstation is required".getBytes(StandardCharsets.UTF_8), StandardCharsets.UTF_8));
 
-        List<ClinicConnectionService.Webhook> result = service("dev", "http://localhost:8080").setUpWebhooks(CLINIC);
+        List<ClinicConnectionService.Webhook> result = service("dev", "https://smileos.example.com").setUpWebhooks(CLINIC);
 
         assertThat(result).allMatch(w -> w.state().equals("ok"));
         verify(client, times(result.size())).sendRaw(eq(HttpMethod.POST), eq("/subscriptions"),
@@ -135,8 +135,8 @@ class ClinicConnectionServiceTest {
         when(repo.findByIsActiveTrue()).thenReturn(List.of(CLINIC));
         TestSession.signIn(Role.ADMIN, null);
         when(client.getRaw(eq("/subscriptions"), any(), any(), any())).thenReturn(JSON.readTree("""
-                [{"SubscriptionNum": 1, "EndPointUrl": "http://localhost:8080/api/webhooks/opendental/patient"},
-                 {"SubscriptionNum": 2, "EndPointUrl": "http://localhost:8080/api/webhooks/opendental/appointment"},
+                [{"SubscriptionNum": 1, "EndPointUrl": "https://smileos.example.com/api/webhooks/opendental/patient"},
+                 {"SubscriptionNum": 2, "EndPointUrl": "https://smileos.example.com/api/webhooks/opendental/appointment"},
                  {"SubscriptionNum": 3, "EndPointUrl": "https://another-vendor.example/hooks"}]"""));
         when(client.sendRaw(eq(HttpMethod.DELETE), eq("/subscriptions/1"), any(), any(), any()))
                 .thenThrow(HttpClientErrorException.create(HttpStatus.NOT_FOUND, "Not Found", null,
@@ -144,7 +144,7 @@ class ClinicConnectionServiceTest {
         FullSyncService fullSync = mock(FullSyncService.class);
         ClinicConnectionService service = new ClinicConnectionService(repo, client, mock(AppUserRepository.class),
                 mock(ResourceMirrorService.class), fullSync, mock(SyncControl.class), jdbc,
-                mock(PlatformTransactionManager.class), "dev", "https://api.opendental.com/api/v1", "http://localhost:8080", 30);
+                mock(PlatformTransactionManager.class), "dev", "https://api.opendental.com/api/v1", "https://smileos.example.com", 30);
         java.util.List<Runnable> later = new java.util.ArrayList<>();
         service.background = later::add;
 
@@ -595,5 +595,31 @@ class ClinicConnectionServiceTest {
                 && "Schedule".equals(m.get("WatchTable")) && "FRONTDESK-PC".equals(m.get("Workstation"))
                 && Integer.valueOf(30).equals(m.get("PollingSeconds"))
                 && "https://smile.example/api/webhooks/opendental/schedule".equals(m.get("EndPointUrl"))), any(), any());
+    }
+
+    @Test
+    void aLocalAddressNeverTakesOverTheWebhooksOfAPracticeReachedOverTheInternet() {
+        // CLINIC connects through Open Dental's Remote API; a developer PC's API must not re-point its webhooks.
+        List<ClinicConnectionService.Webhook> result = service("dev", "http://localhost:8080").setUpWebhooks(CLINIC);
+
+        assertThat(result).allMatch(w -> "off".equals(w.state()) && w.detail().contains("only reachable on this computer"));
+        verify(client, never()).sendRaw(any(), anyString(), any(), any(), any());
+        verify(client, never()).getRaw(anyString(), any(), any(), any());
+    }
+
+    @Test
+    void whichAddressesAreLocal() {
+        assertThat(ClinicConnectionService.localAddress("http://localhost:8080")).isTrue();
+        assertThat(ClinicConnectionService.localAddress("http://127.0.0.1:8080")).isTrue();
+        assertThat(ClinicConnectionService.localAddress("http://192.168.1.20:8080")).isTrue();
+        assertThat(ClinicConnectionService.localAddress("http://10.0.0.5")).isTrue();
+        assertThat(ClinicConnectionService.localAddress("http://172.20.0.1")).isTrue();
+        assertThat(ClinicConnectionService.localAddress("http://[::1]:8080")).isTrue();
+        assertThat(ClinicConnectionService.localAddress("http://smileos-pc.local")).isTrue();
+        assertThat(ClinicConnectionService.localAddress("https://smileos.bucktoothmarketing.com")).isFalse();
+        assertThat(ClinicConnectionService.localAddress("http://69.48.205.78:8088")).isFalse();
+        assertThat(ClinicConnectionService.localAddress("http://172.32.0.1")).isFalse();
+        assertThat(ClinicConnectionService.localAddress("https://fdic-bank.example")).isFalse();
+        assertThat(ClinicConnectionService.localAddress("https://api.opendental.com/api/v1")).isFalse();
     }
 }
