@@ -186,6 +186,15 @@ public class SecurityConfig {
                     json(response, 401, "Your account is no longer active.", "UNAUTHENTICATED");
                     return;
                 }
+                // Signed in with a password that has since been changed or reset (here or elsewhere).
+                // Sessions from before this check existed carry no stamp and simply get one now.
+                String stamp = jwt.getClaimAsString(TokenService.PASSWORD_CLAIM);
+                if (stamp != null && !stamp.equals(TokenService.passwordStamp(user.getPasswordHash()))) {
+                    SecurityContextHolder.clearContext();
+                    response.addHeader(HttpHeaders.SET_COOKIE, tokens.clearCookie().toString());
+                    json(response, 401, "Your password was changed. Please sign in again.", "UNAUTHENTICATED");
+                    return;
+                }
                 response.addHeader(HttpHeaders.SET_COOKIE, tokens.cookie(tokens.issue(user)).toString());
             }
             chain.doFilter(request, response);

@@ -21,6 +21,7 @@ class UserServiceTest {
     private final PasswordEncoder encoder = new BCryptPasswordEncoder(4);
     private AppUserRepository users;
     private AuditService audit;
+    private PasswordHistory history;
     private UserService service;
     private AppUser jane;
 
@@ -28,7 +29,9 @@ class UserServiceTest {
     void setUp() {
         users = mock(AppUserRepository.class);
         audit = mock(AuditService.class);
-        service = new UserService(users, mock(com.clinic.opendental.repository.ClinicRepository.class), encoder, audit, 3, 15);
+        history = mock(PasswordHistory.class);
+        when(history.recent(any())).thenReturn(java.util.List.of());
+        service = new UserService(users, mock(com.clinic.opendental.repository.ClinicRepository.class), encoder, audit, history, 3, 15);
         jane = AppUser.builder().id(UUID.randomUUID()).email("jane@clinic.com").fullName("Jane")
                 .role(Role.FRONT_DESK).active(true).passwordHash(encoder.encode("Correct-horse-42")).build();
         when(users.findByEmail("jane@clinic.com")).thenReturn(Optional.of(jane));
@@ -109,5 +112,58 @@ class UserServiceTest {
                 .isInstanceOf(ApiException.class).hasMessageContaining("at least one active Admin");
         assertThatThrownBy(() -> service.update(admin.getId(), null, null, false, null, null))
                 .isInstanceOf(ApiException.class).hasMessageContaining("at least one active Admin");
+    }
+
+    @Test
+    void changingThePasswordRemembersTheOldOneAndSignsOutOtherSessions() {
+        String before = jane.getPasswordHash();
+        String stampBefore = TokenService.passwordStamp(before);
+        when(users.findById(jane.getId())).thenReturn(Optional.of(jane));
+
+        AppUser changed = service.changePassword(jane.getId(), "Correct-horse-42", "Blue-kettle-river-7", null);
+
+        assertThat(encoder.matches("Blue-kettle-river-7", changed.getPasswordHash())).isTrue();
+        verify(history).remember(jane.getId(), before);
+        // The session fingerprint changes, so sessions signed in with the old password end.
+        assertThat(TokenService.passwordStamp(changed.getPasswordHash())).isNotEqualTo(stampBefore);
+        verify(audit).record(eq("PASSWORD_CHANGED"), any(), eq(jane.getId()), any(), any());
+    }
+
+    @Test
+    void aRecentPasswordCantBeUsedAgain() {
+        when(users.findById(jane.getId())).thenReturn(Optional.of(jane));
+        when(history.recent(jane.getId())).thenReturn(java.util.List.of(encoder.encode("Blue-kettle-river-7")));
+
+        assertThatThrownBy(() -> service.changePassword(jane.getId(), "Correct-horse-42", "Blue-kettle-river-7", null))
+                .isInstanceOf(ApiException.class).hasMessageContaining("used that password recently");
+        assertThatThrownBy(() -> service.changePassword(jane.getId(), "Correct-horse-42", "Correct-horse-42", null))
+                .hasMessageContaining("different from your current");
+        verify(history, never()).remember(any(), any());
+    }
+
+    @Test
+    void wrongCurrentPasswordsCountTowardsTheLockSoTheFormCantBeUsedToGuess() {
+        when(users.findById(jane.getId())).thenReturn(Optional.of(jane));
+
+        for (int i = 0; i < 3; i++) {
+            assertThatThrownBy(() -> service.changePassword(jane.getId(), "guess-number-1x", "Blue-kettle-river-7", null))
+                    .hasMessageContaining("current password is incorrect");
+        }
+
+        assertThat(jane.getLockedUntil()).isAfter(LocalDateTime.now());
+        assertThatThrownBy(() -> service.changePassword(jane.getId(), "Correct-horse-42", "Blue-kettle-river-7", null))
+                .hasMessageContaining("Too many wrong passwords");
+        verify(audit).record(eq("ACCOUNT_LOCKED"), any(), eq(jane.getId()), any(), any());
+    }
+
+    @Test
+    void anAdminResetRemembersTheOldPasswordAndRequiresAChange() {
+        String before = jane.getPasswordHash();
+        when(users.findById(jane.getId())).thenReturn(Optional.of(jane));
+
+        service.resetPassword(jane.getId(), "Temporary-river-58", null);
+
+        assertThat(jane.isMustChangePassword()).isTrue();
+        verify(history).remember(jane.getId(), before);
     }
 }

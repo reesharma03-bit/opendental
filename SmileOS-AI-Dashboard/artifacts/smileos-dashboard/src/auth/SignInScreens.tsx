@@ -194,7 +194,7 @@ function DentistSignUpScreen({ onSignIn }: { onSignIn: () => void }) {
   const [confirm, setConfirm] = useState('');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
-  const rulesMet = RULES.every((rule) => rule.test(password));
+  const rulesMet = RULES.every((rule) => rule.test(password, { email, name: fullName }));
 
   const submit = async (event: FormEvent) => {
     event.preventDefault();
@@ -236,10 +236,11 @@ function DentistSignUpScreen({ onSignIn }: { onSignIn: () => void }) {
         <PasswordField label="Password" value={password} onChange={setPassword} autoComplete="new-password" testId="input-sign-up-password" />
         <ul className="-mt-2 space-y-1 text-[11px]">
           {RULES.map((rule) => (
-            <li key={rule.label} className={`flex items-center gap-1.5 ${rule.test(password) ? 'text-emerald-600' : 'text-slate-400'}`}>
+            <li key={rule.label} className={`flex items-center gap-1.5 ${rule.test(password, { email, name: fullName }) ? 'text-emerald-600' : 'text-slate-500'}`}>
               <Check size={12} /> {rule.label}
             </li>
           ))}
+          <li className="pt-0.5 text-slate-500">{RULES_NOTE}</li>
         </ul>
         <PasswordField label="Confirm password" value={confirm} onChange={setConfirm} autoComplete="new-password" testId="input-sign-up-confirm" />
         <button type="submit" disabled={busy} className={buttonCls} data-testid="button-sign-up">
@@ -250,15 +251,32 @@ function DentistSignUpScreen({ onSignIn }: { onSignIn: () => void }) {
   );
 }
 
-const RULES: { label: string; test: (password: string) => boolean }[] = [
-  { label: 'At least 12 characters', test: (p) => p.length >= 12 },
-  { label: 'Contains a letter', test: (p) => /[A-Za-z]/.test(p) },
+/** Who the password is for: it may not contain their email address or name (the backend checks the same). */
+type Owner = { email?: string; name?: string };
+
+/** Mirrors the backend's PasswordRules; "too common" and "used recently" are checked when it is saved. */
+const RULES: { label: string; test: (password: string, owner: Owner) => boolean }[] = [
+  { label: '12 to 64 characters', test: (p) => p.length >= 12 && p.length <= 64 },
+  { label: 'Contains a letter', test: (p) => /\p{L}/u.test(p) },
   { label: 'Contains a number', test: (p) => /\d/.test(p) },
+  {
+    label: 'Not your name or email',
+    test: (p, { email = '', name = '' }) => {
+      if (!p) return false;
+      const lower = p.toLowerCase();
+      const local = email.split('@')[0].toLowerCase();
+      if (local.length >= 4 && lower.includes(local)) return false;
+      return !name.toLowerCase().split(/[^\p{L}]+/u).some((part) => part.length >= 4 && lower.includes(part));
+    },
+  },
 ];
+
+const RULES_NOTE = 'Common passwords like “Password1234” aren’t accepted, and you can’t reuse any of your last 5.';
 
 /** New password form: inside the full-screen layout when a change is required, or in a dialog. */
 export function ChangePasswordForm({ required, onDone, onCancel }: { required?: boolean; onDone?: () => void; onCancel?: () => void }) {
-  const { setSignedIn } = useAuth();
+  const { user, setSignedIn } = useAuth();
+  const owner: Owner = { email: user?.email, name: user?.fullName };
   const [current, setCurrent] = useState('');
   const [next, setNext] = useState('');
   const [confirm, setConfirm] = useState('');
@@ -290,7 +308,7 @@ export function ChangePasswordForm({ required, onDone, onCancel }: { required?: 
       <PasswordField label="New password" value={next} onChange={setNext} autoComplete="new-password" testId="input-new-password" />
       <ul className="grid gap-1.5 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3" aria-label="Password requirements">
         {RULES.map((rule) => {
-          const ok = rule.test(next);
+          const ok = rule.test(next, owner);
           return (
             <li key={rule.label} className={`flex items-center gap-2 text-[11.5px] ${ok ? 'font-semibold text-emerald-700' : 'text-slate-500'}`}>
               <span className={`flex h-4 w-4 items-center justify-center rounded-full ${ok ? 'bg-emerald-100' : 'bg-slate-200'}`}>{ok && <Check size={11} strokeWidth={3} />}</span>
@@ -298,9 +316,11 @@ export function ChangePasswordForm({ required, onDone, onCancel }: { required?: 
             </li>
           );
         })}
+        <li className="pt-0.5 text-[11px] text-slate-500">{RULES_NOTE}</li>
       </ul>
       <PasswordField label="Repeat new password" value={confirm} onChange={setConfirm} autoComplete="new-password" testId="input-confirm-password"
         hint={confirm.length > 0 ? (matches ? 'Passwords match.' : 'Passwords don’t match yet.') : undefined} />
+      <p className="text-[11px] leading-5 text-slate-500">Saving signs you out on any other computer or phone that’s signed in to your account.</p>
       <button type="submit" disabled={busy} className={buttonCls} data-testid="button-change-password">
         {busy ? <LoaderCircle size={17} className="animate-spin" /> : <KeyRound size={17} />}{busy ? 'Saving…' : required ? 'Save password and continue' : 'Change password'}
       </button>

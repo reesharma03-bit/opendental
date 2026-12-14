@@ -24,24 +24,27 @@ import java.util.UUID;
 @Slf4j
 public class UserService {
 
-    static final int MIN_PASSWORD_LENGTH = 12;
+    static final int MIN_PASSWORD_LENGTH = PasswordRules.MIN_LENGTH;
 
     private final AppUserRepository users;
     private final ClinicRepository clinics;
     private final PasswordEncoder passwords;
     private final AuditService audit;
+    private final PasswordHistory history;
     private final int maxFailedAttempts;
     private final Duration lockout;
     /** Compared against when the email is unknown, so a wrong email takes as long as a wrong password. */
     private final String dummyHash;
 
     public UserService(AppUserRepository users, ClinicRepository clinics, PasswordEncoder passwords, AuditService audit,
+                       PasswordHistory history,
                        @Value("${auth.max-failed-attempts:5}") int maxFailedAttempts,
                        @Value("${auth.lockout-minutes:15}") long lockoutMinutes) {
         this.users = users;
         this.clinics = clinics;
         this.passwords = passwords;
         this.audit = audit;
+        this.history = history;
         this.maxFailedAttempts = maxFailedAttempts;
         this.lockout = Duration.ofMinutes(lockoutMinutes);
         this.dummyHash = passwords.encode(UUID.randomUUID().toString());
@@ -92,34 +95,60 @@ public class UserService {
         return new ApiException(HttpStatus.UNAUTHORIZED, "Email or password is incorrect.");
     }
 
-    @Transactional
+    /**
+     * Not one transaction on purpose, as for {@link #signIn}: a wrong current password counts as a
+     * failed attempt (so this form can't be used to guess it) and that must be saved although the
+     * change is refused. Other sessions of this person end once the password changes (the session
+     * token carries {@link TokenService#passwordStamp}); the caller gets a new session.
+     */
     public AppUser changePassword(UUID userId, String current, String next, HttpServletRequest request) {
         AppUser user = find(userId);
+        if (user.getLockedUntil() != null && user.getLockedUntil().isAfter(LocalDateTime.now())) {
+            audit.record("PASSWORD_CHANGE_FAILED", "account locked", user.getId(), user.getEmail(), request);
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Too many wrong passwords. Try again later.");
+        }
         if (!passwords.matches(current == null ? "" : current, user.getPasswordHash())) {
+            user.setFailedAttempts(user.getFailedAttempts() + 1);
+            if (user.getFailedAttempts() >= maxFailedAttempts) {
+                user.setLockedUntil(LocalDateTime.now().plus(lockout));
+                user.setFailedAttempts(0);
+                audit.record("ACCOUNT_LOCKED", "after " + maxFailedAttempts + " wrong current passwords", user.getId(), user.getEmail(), request);
+            }
+            users.save(user);
+            audit.record("PASSWORD_CHANGE_FAILED", "wrong current password", user.getId(), user.getEmail(), request);
             throw new ApiException(HttpStatus.BAD_REQUEST, "Your current password is incorrect.");
         }
         if (passwords.matches(next == null ? "" : next, user.getPasswordHash())) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Choose a password different from your current one.");
         }
-        checkPassword(next, user.getEmail());
+        checkPassword(next, user.getEmail(), user.getFullName());
+        for (String previous : history.recent(user.getId())) {
+            if (passwords.matches(next, previous)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST,
+                        "You used that password recently. Choose one you haven't used for your last "
+                                + PasswordHistory.REMEMBERED + " passwords.");
+            }
+        }
+        String replaced = user.getPasswordHash();
         user.setPasswordHash(passwords.encode(next));
         user.setMustChangePassword(false);
+        user.setFailedAttempts(0);
         users.save(user);
-        audit.record("PASSWORD_CHANGED", null, user.getId(), user.getEmail(), request);
+        history.remember(user.getId(), replaced);
+        audit.record("PASSWORD_CHANGED", "other sessions signed out", user.getId(), user.getEmail(), request);
         return user;
     }
 
-    /** At least 12 characters with letters and numbers, and not built from the email address. */
+    /** See {@link PasswordRules}: long enough, not common, not the person's email address. */
     static void checkPassword(String password, String email) {
-        if (password == null || password.length() < MIN_PASSWORD_LENGTH) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Use at least " + MIN_PASSWORD_LENGTH + " characters.");
-        }
-        if (!password.matches(".*[A-Za-z].*") || !password.matches(".*\\d.*")) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Use both letters and numbers.");
-        }
-        String local = email == null ? "" : email.split("@")[0].toLowerCase();
-        if (local.length() >= 4 && password.toLowerCase().contains(local)) {
-            throw new ApiException(HttpStatus.BAD_REQUEST, "Don't use your email address in the password.");
+        checkPassword(password, email, null);
+    }
+
+    /** See {@link PasswordRules}: long enough, not common, not the person's email address or name. */
+    static void checkPassword(String password, String email, String fullName) {
+        String problem = PasswordRules.problem(password, email, fullName);
+        if (problem != null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, problem);
         }
     }
 
@@ -186,7 +215,7 @@ public class UserService {
         if (users.findByEmail(cleanEmail).isPresent()) {
             throw new ApiException(HttpStatus.CONFLICT, "An account with this email already exists. Sign in instead.");
         }
-        checkPassword(password, cleanEmail);
+        checkPassword(password, cleanEmail, fullName);
         AppUser user = users.save(AppUser.builder()
                 .email(cleanEmail)
                 .fullName(fullName.trim())
@@ -214,7 +243,7 @@ public class UserService {
         }
         Role parsed = parseRole(role);
         UUID clinicId = clinicFor(parsed, clinicCode);
-        checkPassword(password, cleanEmail);
+        checkPassword(password, cleanEmail, fullName);
         AppUser user = users.save(AppUser.builder()
                 .clinicId(clinicId)
                 .email(cleanEmail)
@@ -273,13 +302,15 @@ public class UserService {
     @Transactional
     public Map<String, Object> resetPassword(UUID id, String password, HttpServletRequest request) {
         AppUser user = find(id);
-        checkPassword(password, user.getEmail());
+        checkPassword(password, user.getEmail(), user.getFullName());
+        String replaced = user.getPasswordHash();
         user.setPasswordHash(passwords.encode(password));
         user.setMustChangePassword(true);
         user.setFailedAttempts(0);
         user.setLockedUntil(null);
         users.save(user);
-        audit.record("PASSWORD_RESET", user.getEmail(), request);
+        history.remember(user.getId(), replaced);
+        audit.record("PASSWORD_RESET", user.getEmail() + "; their sessions signed out", request);
         return describe(user, clinicOf(user));
     }
 

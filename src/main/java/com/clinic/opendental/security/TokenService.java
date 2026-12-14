@@ -64,6 +64,24 @@ public class TokenService {
         return sessionLength;
     }
 
+    /** Claim tying a session to the password it was signed in with (see {@link #passwordStamp}). */
+    public static final String PASSWORD_CLAIM = "pwv";
+
+    /**
+     * A short fingerprint of the stored password hash. When the password is changed or reset the
+     * fingerprint changes, and sessions carrying the old one are ended (SecurityConfig.SessionFilter).
+     * It reveals nothing usable: a hash of a BCrypt hash, cut to 16 characters.
+     */
+    public static String passwordStamp(String passwordHash) {
+        try {
+            byte[] digest = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest((passwordHash == null ? "" : passwordHash).getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(digest).substring(0, 16);
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
+    }
+
     public String issue(AppUser user) {
         Instant now = Instant.now();
         JwtClaimsSet claims = JwtClaimsSet.builder()
@@ -75,6 +93,7 @@ public class TokenService {
                 .claim("role", user.getRole().name())
                 .claim("mcp", user.isMustChangePassword())
                 .claim("clinic", user.getClinicId() == null ? "" : user.getClinicId().toString())
+                .claim(PASSWORD_CLAIM, passwordStamp(user.getPasswordHash()))
                 .build();
         return encoder.encode(JwtEncoderParameters.from(JwsHeader.with(MacAlgorithm.HS256).build(), claims)).getTokenValue();
     }

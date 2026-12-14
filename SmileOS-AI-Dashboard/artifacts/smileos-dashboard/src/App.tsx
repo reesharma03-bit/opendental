@@ -358,7 +358,7 @@ function App() {
         <div className="fixed inset-0 z-[90] flex items-center justify-center bg-slate-950/35 p-4 backdrop-blur-[2px]" onMouseDown={(e) => { if (e.target === e.currentTarget) setPasswordOpen(false); }}>
           <section role="dialog" aria-modal="true" aria-labelledby="change-password-title" className="w-full max-w-[400px] rounded-2xl border border-slate-200 bg-white p-6 shadow-2xl">
             <h2 id="change-password-title" className="font-[Manrope] text-[18px] font-extrabold text-slate-900">Change password</h2>
-            <ChangePasswordForm onDone={() => { setPasswordOpen(false); announce('Password changed.'); }} onCancel={() => setPasswordOpen(false)} />
+            <ChangePasswordForm onDone={() => { setPasswordOpen(false); announce('Password changed. Other devices were signed out.'); }} onCancel={() => setPasswordOpen(false)} />
           </section>
         </div>
       )}
